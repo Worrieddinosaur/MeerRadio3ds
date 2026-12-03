@@ -13,7 +13,7 @@ typedef enum {
 #define VIS_BANDS 16
 
 bool        player_init(void);           /* false if the DSP could not start */
-void        player_exit(void);
+bool        player_exit(void);   /* false: a network thread was still running */
 void        player_play(const char *url);
 void        player_stop(void);
 PlayerState player_state(void);

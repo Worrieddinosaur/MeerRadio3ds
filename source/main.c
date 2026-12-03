@@ -5,14 +5,15 @@
  *   D-Pad L/R ....... tune to previous / next station
  *   D-Pad U/D ....... move through the station list
  *   A ............... play selected station (again = stop)
- *   B ............... stop
+ *   B ............... stop (clears the search while searching)
  *   X ............... favourite on/off
  *   Y ............... switch band  FM > AM > FAV
  *   L / R ........... volume down / up
  *   SELECT .......... screens off (any button turns them back on)
  *   START ........... exit
  *   Touch ........... tap stations, tabs, buttons; drag to scroll
- *   Country button .. opens the country picker (picking one rescans)
+ *   Country button .. opens the country picker (loads the country's saved scan, scans the first time)
+ *   Search box ...... find stations by name or frequency (tap a tab to leave)
  */
 #include <3ds.h>
 #include <citro2d.h>
@@ -24,6 +25,7 @@
 #include <string.h>
 #include <strings.h>
 #include <time.h>
+#include <unistd.h>
 #include "countries.h"
 #include "player.h"
 #include "stations.h"
@@ -46,11 +48,13 @@ static int   nview = 0;
 static int   vband = 0;          /* 0 FM, 1 AM, 2 FAV */
 static int   sel = 0;
 static int   cur = -1;           /* tuned station (index into g_st) */
+static char  query[32] = "";     /* search: when set, the list shows matches from FM and AM */
 static float scroll = 0, scroll_vel = 0;
 static bool  follow = true;
 
 static float tsec = 0;
 static float needle = 0.5f;
+static float fm_lo = 87.5f;      /* FM dial start: 76 when a station is below 87.5 (Japan, Brazil's extended band) */
 static int   needle_band = -1;
 static float name_anim = 1;
 static float vis[VIS_BANDS], peak[VIS_BANDS], peak_hold[VIS_BANDS];
@@ -59,13 +63,18 @@ static char  toast[80];
 static float toast_t = 0;
 
 static bool  audio_ok = false, net_ok = false;
+static bool  ac_ok = false, wifi_up = false;                /* wifi_up: the console is on an access point */
+static bool  tune_waiting = false, scan_waiting = false;    /* to start once Wi-Fi is up */
+static bool  dropped = false;                               /* Wi-Fi went away under a playing stream */
+static float wifi_t = 1;                                    /* since the last Wi-Fi check */
 static bool  screens_off = false, lid_off = false;
 static bool  sleep_allowed = true;
 
 /* touch */
-enum { T_NONE, T_TAB0, T_TAB1, T_TAB2, T_COUNTRY, T_LIST, T_BTN0, T_BTN1, T_BTN2, T_BTN3, T_BTN4 };
+enum { T_NONE, T_TAB0, T_TAB1, T_TAB2, T_SEARCH, T_COUNTRY, T_LIST, T_BTN0, T_BTN1, T_BTN2, T_BTN3, T_BTN4 };
 static int   t_target = T_NONE;
 static bool  t_drag = false;
+static u64   t_drag_end = 0;      /* when the last list drag let go */
 static int   t_start_y = 0, t_last_y = 0;
 static touchPosition t_last;
 
@@ -74,6 +83,7 @@ static bool  picker_open = false;
 static int   pk_sel = 0;
 static float pk_scroll = 0, pk_vel = 0;
 static bool  pk_drag = false, pk_touch = false;
+static u64   pk_drag_end = 0;     /* when the last drag let go */
 static int   pk_start_y = 0, pk_last_y = 0;
 static touchPosition pk_last;
 #define PK_Y0  44
@@ -130,8 +140,11 @@ static int cmp_view(const void *a, const void *b) {
 static void rebuild_view(void) {
     int keep = (sel >= 0 && sel < nview) ? view[sel] : -1;
     nview = 0;
+    fm_lo = 87.5f;
     for (int i = 0; i < g_nst; i++) {
-        bool in = vband == 2 ? g_st[i].fav : ((int)g_st[i].band == vband && station_shows(i));
+        if (g_st[i].band == BAND_FM && g_st[i].freq < 87.5f && (station_shows(i) || g_st[i].fav || i == cur)) fm_lo = 76.0f;
+        bool in = query[0] ? station_shows(i) && station_matches(&g_st[i], query)
+                : vband == 2 ? g_st[i].fav : ((int)g_st[i].band == vband && station_shows(i));
         if (in) view[nview++] = i;
     }
     qsort(view, (size_t)nview, sizeof(int), cmp_view);
@@ -147,15 +160,40 @@ static void freq_str(const Station *s, char *out, size_t n) {
     else snprintf(out, n, "%4d", (int)(s->freq + 0.5f));
 }
 
+/* socInit only says the sockets service started; whether the console is on Wi-Fi comes from
+ * ac:u, asked twice a second (without ac:u, assume it is and let the stream try), and the
+ * console must have an IP address too: emulators like Azahar always answer "connected".
+ * The address is asked only until there is one: gethostid shares the sockets session with
+ * the stream's poll() and would wait behind it, stalling a frame. */
+static void poll_wifi(float dt) {
+    if ((wifi_t += dt) < 0.5f) return;
+    wifi_t = 0;
+    u32 st = 0;
+    bool up = net_ok && (!ac_ok || (R_SUCCEEDED(ACU_GetWifiStatus(&st)) && st != 0));
+    if (up && !wifi_up) {
+        long ip = gethostid();   /* 0: no address yet, -1: the sockets service didn't answer */
+        up = ip != 0 && ip != -1;
+    }
+    if (up != wifi_up) logf_("Wi-Fi %s", up ? "connected" : "disconnected");
+    wifi_up = up;
+}
+
 static void tune_to(int idx) {
     if (idx < 0 || idx >= g_nst) return;
     if (!audio_ok) { show_toast("AUDIO NOT AVAILABLE"); return; }
     cur = idx;
-    logf_("tune %s %.1f %s", g_st[idx].band == BAND_FM ? "FM" : "AM", g_st[idx].freq, g_st[idx].url);
-    player_play(g_st[idx].url);
     snprintf(g_set.last, sizeof g_set.last, "%s", g_st[idx].url);
     settings_save();
     name_anim = 0;
+    dropped = false;
+    tune_waiting = !wifi_up;      /* the main loop tunes in once Wi-Fi is up */
+    if (tune_waiting) {
+        player_stop();
+        logf_("tune %s once Wi-Fi is up", g_st[idx].url);
+        return;
+    }
+    logf_("tune %s %.1f %s", g_st[idx].band == BAND_FM ? "FM" : "AM", g_st[idx].freq, g_st[idx].url);
+    player_play(g_st[idx].url);
 }
 
 static void tune_step(int dir) {
@@ -168,21 +206,55 @@ static void tune_step(int dir) {
     tune_to(view[np]);
 }
 
-static bool is_playing(void) {
+static bool player_active(void) {
     PlayerState s = player_state();
     return s == PS_PLAYING || s == PS_BUFFERING || s == PS_CONNECTING;
 }
 
+/* playing, or about to once Wi-Fi is up */
+static bool is_playing(void) { return tune_waiting || player_active(); }
+
+static void stop_play(void) {
+    tune_waiting = dropped = false;
+    player_stop();
+}
+
 static void toggle_play(void) {
-    if (is_playing()) { player_stop(); return; }
+    if (is_playing()) { stop_play(); return; }
     if (nview && sel < nview) tune_to(view[sel]);
     else if (cur >= 0) tune_to(cur);
 }
 
 static void set_band(int b) {
     vband = (b + 3) % 3;
+    query[0] = 0;                 /* picking a band leaves the search */
     rebuild_view();
     scroll = 0;
+}
+
+static void set_query(const char *q) {
+    snprintf(query, sizeof query, "%s", q);
+    rebuild_view();
+    scroll = 0;
+}
+
+/* The system keyboard is a library applet: this blocks until OK or Cancel, and
+ * the APT hook pauses and restarts the station around it, as for the HOME Menu. */
+static void open_search(void) {
+    SwkbdState kb;
+    char in[128], q[sizeof query];
+    swkbdInit(&kb, SWKBD_TYPE_NORMAL, 2, (int)sizeof query - 1);
+    swkbdSetValidation(&kb, SWKBD_ANYTHING, 0, 0);    /* OK on empty text clears the search */
+    swkbdSetHintText(&kb, "Name or frequency, e.g. rock or 89.1");
+    swkbdSetInitialText(&kb, query);
+    if (swkbdInputText(&kb, in, sizeof in) != SWKBD_BUTTON_CONFIRM) return;
+    fold_ascii(in, q, sizeof q);                        /* station names are plain ASCII */
+    size_t n = strlen(q);
+    while (n && q[n - 1] == ' ') q[--n] = 0;
+    const char *p = q;
+    while (*p == ' ') p++;
+    set_query(p);
+    logf_("search \"%s\": %d stations", query, nview);
 }
 
 static void toggle_fav(void) {
@@ -204,24 +276,29 @@ static void change_volume(float d) {
 static void start_scan(void) {
     if (scan_state() == SCAN_RUNNING) return;
     if (!net_ok) { show_toast("NO NETWORK"); return; }
+    scan_waiting = !wifi_up;      /* the main loop starts it once Wi-Fi is up */
+    if (scan_waiting) { show_toast("SCAN STARTS ONCE WI-FI CONNECTS"); return; }
     logf_("scan %s", g_set.country);
     scan_start();
 }
 
-/* switching country throws away the old scan and loads the new one */
-static void set_country(const char *code) {
-    if (!strcasecmp(code, g_set.country) && scan_has_cache()) return;
-    snprintf(g_set.country, sizeof g_set.country, "%s", code);
-    settings_save();
-    rebuild_view();
-    if (scan_state() == SCAN_RUNNING) return;
+/* shows the saved scan of g_set.country, or scans it the first time */
+static void load_country(void) {
     char keep[384];
     snprintf(keep, sizeof keep, "%s", cur >= 0 ? g_st[cur].url : "");
-    scan_clear();
+    bool cached = scan_load();
     cur = station_find_url(keep);
+    sel = -1;                    /* the selection's g_st index now names another station */
     rebuild_view();
     scroll = 0;
-    start_scan();
+    scan_waiting = false;        /* one waiting for Wi-Fi was for the old country */
+    if (!cached) start_scan();   /* a scan still running for the old country retries this when it ends */
+}
+
+static void set_country(const char *code) {
+    snprintf(g_set.country, sizeof g_set.country, "%s", code);
+    settings_save();
+    load_country();
 }
 
 static void open_picker(void) {
@@ -251,6 +328,7 @@ static void apt_hook(APT_HookType hook, void *param) {
             player_set_suspended(false);
             logf_(hook == APTHOOK_ONWAKEUP ? "woke up" : "back from HOME");
             if (was_playing) resume_wanted = true;
+            wifi_t = 1;           /* check Wi-Fi again before tuning back in */
             if (hook == APTHOOK_ONWAKEUP) woke_up = true;
             was_playing = false;
             break;
@@ -302,11 +380,11 @@ static void draw_statusbar(void) {
     ui_rect(230, 9, 52, 5, C_BLACK);
     ui_rect(231, 10, 50 * g_set.volume, 3, C_GREEN);
 
-    /* wifi */
-    u8 wf = osGetWifiStrength();
+    /* wifi: signal bars, red when not connected */
+    u8 wf = wifi_up ? osGetWifiStrength() : 0;
     for (int i = 0; i < 3; i++) {
         float h = 3 + i * 3;
-        ui_rect(292 + i * 4, 15 - h, 3, h, (i < wf) ? C_WHITE : C_GRAY);
+        ui_rect(292 + i * 4, 15 - h, 3, h, (i < wf) ? C_WHITE : wifi_up ? C_GRAY : C_RED);
     }
 
     /* clock */
@@ -388,6 +466,10 @@ static void draw_lcd(void) {
     u32 lc = C_YELLOW;
     if (!audio_ok) { snprintf(line, sizeof line, "AUDIO OFF: dump DSP firmware (sdmc:/3ds/dspfirm.cdc)"); lc = C_RED; }
     else if (!net_ok) { snprintf(line, sizeof line, "NO NETWORK - check Wi-Fi"); lc = C_RED; }
+    else if (!wifi_up) {
+        snprintf(line, sizeof line, "NO WI-FI - %s", tune_waiting ? "tunes in once connected" : "waiting for a connection");
+        lc = C_RED;
+    }
     else if (ps == PS_ERROR) { player_get_error(line, sizeof line); lc = C_RED; }
     else if (ps == PS_PLAYING) {
         char raw[256];
@@ -415,7 +497,7 @@ static void draw_lcd(void) {
 }
 
 static void band_range(Band b, float *lo, float *hi) {
-    if (b == BAND_FM) { *lo = 87.5f; *hi = 108.0f; }
+    if (b == BAND_FM) { *lo = fm_lo; *hi = 108.0f; }
     else { *lo = 530; *hi = 1710; }
 }
 
@@ -432,7 +514,7 @@ static void draw_dial(float dt) {
 #define FX(f) (x0 + ((f) - lo) / (hi - lo) * (x1 - x0))
 
     if (band == BAND_FM) {
-        for (float f = 88.0f; f <= 108.01f; f += 0.5f) {
+        for (float f = lo + 0.5f; f <= 108.01f; f += 0.5f) {
             int fi = (int)roundf(f * 2);
             bool major = (fi % 4) == 0, mid = (fi % 2) == 0;
             float h = major ? 10 : (mid ? 7 : 4);
@@ -563,8 +645,9 @@ static void mini_eq(float x, float y, u32 c) {
 static void draw_list(void) {
     PlayerState ps = player_state();
     if (nview == 0) {
-        const char *a = vband == 2 ? "NO FAVORITES YET" : "NO STATIONS HERE";
-        const char *b = vband == 2 ? "PRESS X ON A STATION TO ADD IT" : "TAP SCAN TO FIND AM/FM STATIONS";
+        const char *a = query[0] ? "NO MATCH" : vband == 2 ? "NO FAVORITES YET" : "NO STATIONS HERE";
+        const char *b = query[0] ? "TAP SEARCH TO CHANGE IT, B TO CLEAR"
+                      : vband == 2 ? "PRESS X ON A STATION TO ADD IT" : "TAP SCAN TO FIND AM/FM STATIONS";
         ui_icon(vband == 2 ? IC_HEART : IC_SCAN, 160 - 11, 70, 2, C_GRAY, false);
         ui_text_center(160, 102, a, 2, C_LGRAY);
         ui_text_center(160, 122, b, 1, C_GRAY);
@@ -621,15 +704,21 @@ static void draw_header(void) {
     ui_rect(0, LIST_Y0 - 2, 320, 2, C_BLUE);
     for (int i = 0; i < 3; i++) {
         float x = 4 + i * 52, y = 3;
-        bool act = vband == i;
+        bool act = vband == i && !query[0];
         bool pr = t_target == T_TAB0 + i;
         if (act) ui_bevel(x, y + (pr ? 1 : 0), 48, 19, C_YELLOW, C_WHITE, C_ORANGE);
         else ui_bevel(x, y + (pr ? 1 : 0), 48, 19, C_DGRAY, C_GRAY, C_BLACK);
         ui_text_center(x + 24, y + 3 + (pr ? 1 : 0), tabs[i], 2, act ? C_BLACK : C_LGRAY);
     }
+    /* search box: what is being searched (or SEARCH) over the station count */
+    bool spr = t_target == T_SEARCH;
+    float sx = 160, sy = 3 + (spr ? 1 : 0);
+    if (query[0]) ui_bevel(sx, sy, 98, 19, C_YELLOW, C_WHITE, C_ORANGE);
+    else ui_bevel(sx, sy, 98, 19, C_DGRAY, C_GRAY, C_BLACK);
+    ui_text_clip(sx + 4, sy + 2, query[0] ? query : "SEARCH", 1, query[0] ? C_BLACK : C_WHITE, sx + 3, sx + 95);
     char cnt[16];
     snprintf(cnt, sizeof cnt, "%d ST", nview);
-    ui_text(166, 11, cnt, 1, C_LGRAY);
+    ui_text(sx + 4, sy + 10, cnt, 1, query[0] ? C_NAVY : C_LGRAY);
 
     bool pr = t_target == T_COUNTRY;
     ui_bevel(262, 3 + (pr ? 1 : 0), 54, 19, C_TEAL, C_CYAN, C_BLACK);
@@ -684,16 +773,24 @@ static void draw_scan_overlay(void) {
     char l[48];
     snprintf(l, sizeof l, "%s", country_name(g_set.country));
     ui_text(92, 106, l, 1, C_LGRAY);
-    /* spinner */
-    for (int i = 0; i < 8; i++) {
-        float a = i * 0.785398f + tsec * 5;
-        float px = 160 + cosf(a) * 10, py = 140 + sinf(a) * 10;
-        float t = fmodf((float)i / 8.0f + tsec * 0.8f, 1.0f);
-        ui_rect(px - 1.5f, py - 1.5f, 3, 3, ui_mix(C_DGRAY, C_YELLOW, t));
-    }
-    snprintf(l, sizeof l, "FOUND %d", scan_found());
-    ui_text_center(160, 156, l, 1, C_YELLOW);
     ui_text_clip(52, 118, scan_msg(), 1, C_SKY, 52, 270);
+    /* progress bar, with a light sweeping across the filled part so a slow server doesn't look frozen */
+    int pct = scan_progress();
+    float bx = 52, by = 132, bw = 216, bh = 12, fw = (bw - 4) * pct / 100.0f;
+    ui_rect(bx, by, bw, bh, C_BLACK);
+    ui_frame(bx, by, bw, bh, 1, C_SKY);
+    ui_rect(bx + 2, by + 2, fw, bh - 4, C_YELLOW);
+    float sx = bx + 2 + fmodf(tsec * 90, bw + 40) - 20;
+    for (int i = 0; i < 12; i++) {
+        float x = sx + i * 2;
+        if (x >= bx + 2 && x + 2 <= bx + 2 + fw) ui_rect(x, by + 2, 2, bh - 4, ui_mix(C_YELLOW, C_WHITE, 1 - fabsf(i - 5.5f) / 6));
+    }
+    snprintf(l, sizeof l, "%d%%", pct);
+    ui_text(bx + bw - ui_text_w(l, 1), 152, l, 1, C_WHITE);
+    if (scan_found()) {
+        snprintf(l, sizeof l, "FOUND %d", scan_found());
+        ui_text(bx, 152, l, 1, C_YELLOW);
+    }
 }
 
 static float pk_max(void) {
@@ -724,7 +821,7 @@ static void draw_picker(void) {
     ui_rect(0, 0, 320, PK_Y0 - 2, C_NAVY);
     ui_rect(0, PK_Y0 - 2, 320, 2, C_BLUE);
     ui_text(8, 6, "PICK YOUR COUNTRY", 2, C_WHITE);
-    ui_text(8, 26, "Picking one scans its AM/FM stations", 1, C_LGRAY);
+    ui_text(8, 26, "Picking one loads its stations; SCAN updates", 1, C_LGRAY);
     ui_rect(0, PK_Y1, 320, 240 - PK_Y1, C_DGRAY);
     ui_rect(0, PK_Y1, 320, 1, C_GRAY);
     ui_text(8, PK_Y1 + 13, "A/TAP: PICK", 1, C_WHITE);
@@ -747,7 +844,9 @@ static void picker_input(u32 kd, u32 kh, u32 ku, u32 kr) {
     hidTouchRead(&tp);
     if (kd & KEY_TOUCH) {
         pk_touch = tp.py >= PK_Y0 && tp.py < PK_Y1;
-        pk_drag = false;
+        /* not a tap when the list still coasts (that touch only stops it) or a drag just let go:
+         * a finger on the resistive screen often loses contact for a moment as it lifts */
+        pk_drag = fabsf(pk_vel) > 1.0f || osGetTime() - pk_drag_end < 250;
         pk_start_y = pk_last_y = tp.py;
         pk_last = tp;
         pk_vel = 0;
@@ -759,7 +858,8 @@ static void picker_input(u32 kd, u32 kh, u32 ku, u32 kr) {
         pk_last = tp;
     } else if ((ku & KEY_TOUCH) && pk_touch) {
         pk_touch = false;
-        if (!pk_drag) {
+        if (pk_drag) pk_drag_end = osGetTime();
+        else {
             int row = (int)((pk_last.py - PK_Y0 + pk_scroll) / PK_ROW);
             if (row >= 0 && row < COUNTRY_COUNT) {
                 pk_sel = row;
@@ -799,6 +899,7 @@ static void draw_bottom(void) {
 static int hit_test(int x, int y) {
     if (y < LIST_Y0 - 2) {
         for (int i = 0; i < 3; i++) if (x >= 4 + i * 52 && x < 52 + i * 52) return T_TAB0 + i;
+        if (x >= 160 && x < 258) return T_SEARCH;
         if (x >= 262) return T_COUNTRY;
         return T_NONE;
     }
@@ -814,11 +915,12 @@ static int hit_test(int x, int y) {
 static void activate(int target, touchPosition tp) {
     switch (target) {
         case T_TAB0: case T_TAB1: case T_TAB2: set_band(target - T_TAB0); break;
+        case T_SEARCH: open_search(); break;
         case T_COUNTRY: open_picker(); break;
         case T_LIST: {
             int row = (int)((tp.py - LIST_Y0 + scroll) / ROW_H);
             if (row >= 0 && row < nview) {
-                if (view[row] == cur && is_playing()) player_stop();
+                if (view[row] == cur && is_playing()) stop_play();
                 else { sel = row; tune_to(view[row]); }
             }
             break;
@@ -836,7 +938,9 @@ static void handle_touch(u32 kd, u32 kh, u32 ku) {
     hidTouchRead(&tp);
     if (kd & KEY_TOUCH) {
         t_target = hit_test(tp.px, tp.py);
-        t_drag = false;
+        /* same rule as the country picker: stopping a coasting list or a finger bouncing as it
+         * lifts off a drag doesn't tune a station */
+        t_drag = t_target == T_LIST && (fabsf(scroll_vel) > 1.0f || osGetTime() - t_drag_end < 250);
         t_start_y = t_last_y = tp.py;
         t_last = tp;
         scroll_vel = 0;
@@ -852,6 +956,7 @@ static void handle_touch(u32 kd, u32 kh, u32 ku) {
         t_last_y = tp.py;
         t_last = tp;
     } else if (ku & KEY_TOUCH) {
+        if (t_drag) t_drag_end = osGetTime();
         if (t_target != T_NONE && !t_drag) activate(t_target, t_last);
         t_target = T_NONE;
     }
@@ -872,11 +977,13 @@ int main(void) {
 
     u32 *soc_buf = (u32 *)memalign(0x1000, SOC_BUFSIZE);
     net_ok = soc_buf && R_SUCCEEDED(socInit(soc_buf, SOC_BUFSIZE));
+    ac_ok = R_SUCCEEDED(acInit());
 
     ui_init();
     stations_init();
     log_reset();
-    logf_("start (net %d)", net_ok ? 1 : 0);
+    logf_("start (net %d, ac %d, build " __DATE__ " " __TIME__ ")", net_ok ? 1 : 0, ac_ok ? 1 : 0);
+    poll_wifi(1);
     if (g_first_run) {
         const char *sys = country_from_system();
         if (sys) snprintf(g_set.country, sizeof g_set.country, "%s", sys);
@@ -891,12 +998,13 @@ int main(void) {
     player_set_volume(g_set.volume);
     player_set_static(g_set.static_on);
 
+    bool cached = scan_load();
     cur = station_find_url(g_set.last);
     if (cur >= 0) vband = (int)g_st[cur].band;
     rebuild_view();
 
-    if (!scan_has_cache() && net_ok) scan_start();
-    else if (cur >= 0 && audio_ok && net_ok && osGetWifiStrength() > 0) tune_to(cur);
+    if (!cached) start_scan();
+    else if (cur >= 0 && audio_ok) tune_to(cur);   /* waits for Wi-Fi if the console isn't on it yet */
 
     hidSetRepeatParameters(18, 5);
     u64 last = osGetTime();
@@ -928,12 +1036,30 @@ int main(void) {
             bool ok = ss == SCAN_DONE;
             int n = scan_collect();
             cur = station_find_url(keep);
+            sel = -1;                /* the list was refilled, in a new order */
             rebuild_view();
-            logf_("scan done: %s (%d added)", m, n);
-            if (ok && n > 0) show_toast("FOUND %d STATIONS IN %s", n, g_set.country);
-            else if (ok) show_toast("NO MP3 AM/FM STATIONS FOUND FOR %s", g_set.country);
-            else show_toast("%s", m);
+            if (n < 0) {
+                logf_("country changed during scan, loading %s", g_set.country);
+                load_country();
+            } else {
+                logf_("scan done: %s (%d added)", m, n);
+                if (ok && scan_found() > 0) show_toast("FOUND %d STATIONS IN %s", scan_found(), g_set.country);
+                else if (ok) show_toast("NO MP3/AAC AM/FM STATIONS FOUND FOR %s", g_set.country);
+                else show_toast("%s", m);
+            }
         }
+
+        poll_wifi(dt);
+        /* Wi-Fi lost under a playing stream: the buffer may carry it through a short drop, so
+         * it is tuned again only if the stream dies (see the PS_ERROR log below) */
+        static bool was_up = false;
+        if (was_up && !wifi_up && cur >= 0 && player_active()) dropped = true;
+        was_up = wifi_up;
+        if (wifi_up && tune_waiting) {
+            tune_waiting = false;
+            tune_to(cur);
+        }
+        if (wifi_up && scan_waiting) start_scan();
 
         player_tick();
         if (resume_wanted) {
@@ -959,8 +1085,14 @@ int main(void) {
                 char e[128];
                 player_get_error(e, sizeof e);
                 logf_("error: %s", e);
+                /* the stream died with the Wi-Fi: tune in again, now or once it's back */
+                wifi_t = 1;
+                poll_wifi(0);
+                if (cur >= 0 && (dropped || !wifi_up)) tune_to(cur);
             } else if (ps_now == PS_PLAYING) {
                 logf_("playing (%d kbps, %d ch)", player_bitrate(), player_channels());
+            } else if (ps_now == PS_BUFFERING && last_ps == PS_PLAYING) {
+                logf_("stream ran out of data, buffering again");
             }
             last_ps = ps_now;
         }
@@ -976,10 +1108,13 @@ int main(void) {
             if (kd & KEY_RIGHT) tune_step(1);
             if (kd & KEY_LEFT) tune_step(-1);
             if (kd & KEY_A) {
-                if (nview && view[sel] == cur && is_playing()) player_stop();
+                if (nview && view[sel] == cur && is_playing()) stop_play();
                 else if (nview) tune_to(view[sel]);
             }
-            if (kd & KEY_B) player_stop();
+            if (kd & KEY_B) {
+                if (query[0]) set_query("");
+                else stop_play();
+            }
             if (kd & KEY_X) toggle_fav();
             if (kd & KEY_Y) set_band(vband + 1);
             if (kr & KEY_R) change_volume(0.05f);
@@ -1028,7 +1163,7 @@ int main(void) {
             }
         }
 
-        bool want_sleep = !(is_playing() && headphones);
+        bool want_sleep = !(player_active() && headphones);   /* waiting for Wi-Fi doesn't keep it awake */
         if (want_sleep != sleep_allowed) { aptSetSleepAllowed(want_sleep); sleep_allowed = want_sleep; }
 
         if (name_anim < 1) name_anim += dt * 4;
@@ -1047,9 +1182,13 @@ int main(void) {
     logf_("exit");
     aptUnhook(&apt_cookie);
     settings_save();
-    player_exit();
+    /* the scan and stream threads must be out of libcurl before socExit (see player_exit) */
+    scan_cancel();
+    for (int i = 0; i < 300 && scan_state() == SCAN_RUNNING; i++) svcSleepThread(10 * 1000000LL);
+    if (!player_exit() || scan_state() == SCAN_RUNNING) logf_("exit: a network thread was still running");
     set_screens(true);
     aptSetSleepAllowed(true);
+    if (ac_ok) acExit();
     if (net_ok) socExit();
     ptmuExit();
     C2D_Fini();

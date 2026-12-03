@@ -2,9 +2,11 @@
  * Meer Radio - station list, settings and the online "SCAN"
  *
  * stations.txt  : your own list (created with defaults on first run)
- * scanned.txt   : stations found by SCAN (radio-browser.info, MP3 only,
- *                 kept only if the name contains a real AM/FM frequency)
- * settings.txt  : volume, country, last station, favourites
+ * scanned_XX.txt: stations found by SCAN for country XX (radio-browser.info, MP3/AAC
+ *                 only, kept only if the name contains a real AM/FM frequency). One file
+ *                 per country, so switching back loads it at once; SCAN downloads it again.
+ * settings.txt  : volume, country, last station, favourites (whole station lines, so a
+ *                 favourite found by SCAN in another country still shows under FAV)
  *
  * Line format for station files:   FM|90.3|KEXP Seattle|https://...
  */
@@ -20,7 +22,6 @@
 #include "stations.h"
 
 #define STATIONS_FILE APP_DIR "/stations.txt"
-#define SCANNED_FILE  APP_DIR "/scanned.txt"
 #define SETTINGS_FILE APP_DIR "/settings.txt"
 #define MAX_FAVS 256
 
@@ -29,12 +30,12 @@ int      g_nst = 0;
 Settings g_set;
 bool     g_first_run = false;
 
-static char favs[MAX_FAVS][384];
+static Station favs[MAX_FAVS];   /* name empty: saved by an older version as a bare URL */
 static int nfavs = 0;
 
 static const char *DEFAULT_HEADER =
     "# Meer Radio station list\n"
-    "# Format: BAND|FREQUENCY|NAME|STREAM URL|COUNTRY   (MP3 streams only)\n"
+    "# Format: BAND|FREQUENCY|NAME|STREAM URL|COUNTRY   (MP3 or AAC streams)\n"
     "# BAND is FM (MHz) or AM (kHz). COUNTRY is a 2-letter code like US or GB:\n"
     "# the station only shows when that country is picked. Leave it off to show it everywhere.\n"
     "# Lines starting with # are ignored. Tip: SCAN pulls in real AM/FM stations for your country.\n";
@@ -154,7 +155,9 @@ bool parse_freq(const char *name, Band *band, float *freq) {
             ((b >= 3 && !strncasecmp(name + b - 3, "top", 3)) || !strncasecmp(name + a, "hit", 3) ||
              !strncasecmp(name + a, "song", 4) || !strncasecmp(name + a, "classic", 7))) { i = k; continue; }
 
-        if ((fmA || fmB || mhz) && v >= 87.5f && v <= 108.05f) {
+        /* labelled FM goes down to 76 MHz (Japan's band is 76-95, Brazil's extended band 76-88);
+         * there only with a decimal, so "FM 80" or "80's" stays a decade */
+        if ((fmA || fmB || mhz) && (v >= 87.5f || (dec && v >= 76.0f)) && v <= 108.05f) {
             *band = BAND_FM; *freq = roundf(v * 10.0f) / 10.0f; return true;
         }
         if ((amA || amB || khz) && !dec && v >= 530 && v <= 1710) {
@@ -204,6 +207,8 @@ int station_find_url(const char *url) {
 
 static bool is_dup(const Station *list, int n, const Station *s) {
     for (int i = 0; i < n; i++) {
+        /* a favourite kept from another country doesn't hide this country's own copy */
+        if (list[i].country[0] && s->country[0] && strcasecmp(list[i].country, s->country)) continue;
         if (!strcmp(list[i].url, s->url)) return true;
         if (list[i].band == s->band && fabsf(list[i].freq - s->freq) < 0.05f &&
             !strncasecmp(list[i].name, s->name, 10))
@@ -221,6 +226,8 @@ static int load_file(const char *path, bool scanned) {
         Station st;
         if (!parse_line(line, &st)) continue;
         st.scanned = scanned;
+        /* scans saved before they carried their country */
+        if (scanned && !st.country[0]) snprintf(st.country, sizeof st.country, "%s", g_set.country);
         if (is_dup(g_st, g_nst, &st)) continue;
         g_st[g_nst++] = st;
         added++;
@@ -233,8 +240,18 @@ static void apply_favs(void) {
     for (int i = 0; i < g_nst; i++) {
         g_st[i].fav = false;
         for (int j = 0; j < nfavs; j++)
-            if (!strcmp(favs[j], g_st[i].url)) { g_st[i].fav = true; break; }
+            if (!strcmp(favs[j].url, g_st[i].url)) {
+                g_st[i].fav = true;
+                if (!favs[j].name[0]) favs[j] = g_st[i];   /* bare URL: saved whole from now on */
+                break;
+            }
     }
+}
+
+/* BAND|FREQ|NAME|URL|COUNTRY, the station file format */
+static void put_line(FILE *f, const char *prefix, const Station *s) {
+    if (s->band == BAND_FM) fprintf(f, "%sFM|%.1f|%s|%s|%s\n", prefix, s->freq, s->name, s->url, s->country);
+    else fprintf(f, "%sAM|%d|%s|%s|%s\n", prefix, (int)s->freq, s->name, s->url, s->country);
 }
 
 void station_toggle_fav(int idx) {
@@ -242,11 +259,11 @@ void station_toggle_fav(int idx) {
     Station *s = &g_st[idx];
     s->fav = !s->fav;
     if (s->fav) {
-        if (nfavs < MAX_FAVS) snprintf(favs[nfavs++], sizeof favs[0], "%s", s->url);
+        if (nfavs < MAX_FAVS) favs[nfavs++] = *s;
     } else {
         for (int j = 0; j < nfavs; j++) {
-            if (!strcmp(favs[j], s->url)) {
-                memmove(favs[j], favs[j + 1], (size_t)(nfavs - j - 1) * sizeof favs[0]);
+            if (!strcmp(favs[j].url, s->url)) {
+                memmove(&favs[j], &favs[j + 1], (size_t)(nfavs - j - 1) * sizeof favs[0]);
                 nfavs--;
                 break;
             }
@@ -269,12 +286,19 @@ static void settings_load(void) {
         char *eq = strchr(line, '=');
         if (!eq) continue;
         *eq = 0;
-        const char *k = line, *v = eq + 1;
+        const char *k = line;
+        char *v = eq + 1;
         if (!strcmp(k, "volume")) g_set.volume = (float)atof(v);
         else if (!strcmp(k, "country")) snprintf(g_set.country, sizeof g_set.country, "%.2s", v);
         else if (!strcmp(k, "last")) snprintf(g_set.last, sizeof g_set.last, "%s", v);
         else if (!strcmp(k, "static")) g_set.static_on = atoi(v) != 0;
-        else if (!strcmp(k, "fav") && nfavs < MAX_FAVS) snprintf(favs[nfavs++], sizeof favs[0], "%s", v);
+        else if (!strcmp(k, "fav") && nfavs < MAX_FAVS) {
+            Station *fv = &favs[nfavs];
+            memset(fv, 0, sizeof *fv);
+            if (!strchr(v, '|')) snprintf(fv->url, sizeof fv->url, "%s", v);   /* older versions: URL only */
+            else if (!parse_line(v, fv)) continue;
+            nfavs++;
+        }
     }
     fclose(f);
     if (g_set.volume < 0 || g_set.volume > 1) g_set.volume = 0.8f;
@@ -285,7 +309,10 @@ void settings_save(void) {
     if (!f) return;
     fprintf(f, "volume=%.2f\ncountry=%s\nstatic=%d\nlast=%s\n", g_set.volume, g_set.country,
             g_set.static_on ? 1 : 0, g_set.last);
-    for (int j = 0; j < nfavs; j++) fprintf(f, "fav=%s\n", favs[j]);
+    for (int j = 0; j < nfavs; j++) {
+        if (favs[j].name[0]) put_line(f, "fav=", &favs[j]);
+        else fprintf(f, "fav=%s\n", favs[j].url);
+    }
     fclose(f);
 }
 
@@ -318,23 +345,54 @@ void stations_init(void) {
         if (app) fprintf(app, "%s\n", DEFAULT_STATIONS[d]);
     }
     if (app) fclose(app);
-    load_file(SCANNED_FILE, true);
+    remove(APP_DIR "/scanned.txt");   /* older versions kept a single country's scan here */
+    /* favourites found by SCAN, in this country or another: no list loaded so far has them */
+    for (int j = 0; j < nfavs && g_nst < MAX_STATIONS; j++) {
+        if (!favs[j].name[0] || station_find_url(favs[j].url) >= 0) continue;
+        g_st[g_nst] = favs[j];
+        g_st[g_nst++].scanned = true;
+    }
     apply_favs();
+}
+
+/* saved SCAN of one country: scanned_BR.txt */
+static void cache_path(const char *cc, char *out, size_t n) {
+    char c[3] = "";
+    for (int i = 0; i < 2 && isalpha((unsigned char)cc[i]); i++) c[i] = (char)toupper((unsigned char)cc[i]);
+    snprintf(out, n, APP_DIR "/scanned_%s.txt", c);
+}
+
+/* scanned stations leave memory with their country, favourites stay */
+static void drop_scanned(void) {
+    int w = 0;
+    for (int i = 0; i < g_nst; i++)
+        if (!g_st[i].scanned || g_st[i].fav) g_st[w++] = g_st[i];
+    g_nst = w;
 }
 
 /* ----------------------------------------------------------------- scan */
 
-typedef struct { char *d; size_t n, cap; } Buf;
+typedef struct { char *d; size_t n, cap, seen; int nst; } Buf;
 
 static volatile ScanState s_state = SCAN_IDLE;
 static volatile int s_found = 0;
+static volatile int s_pct = 0;    /* progress bar, 0-100 */
+static volatile bool s_cancel = false;
+static int s_expect = 1000;       /* stations the directory will send */
 static char s_msg[96];
 static Station *s_res = NULL;
 static int s_nres = 0;
 static char s_country[4];
 
+/* curl calls this about once a second even while waiting for a server */
+static int cancel_cb(void *u, curl_off_t a, curl_off_t b, curl_off_t c, curl_off_t d) {
+    (void)u; (void)a; (void)b; (void)c; (void)d;
+    return s_cancel;
+}
+
 static size_t buf_cb(char *p, size_t sz, size_t nm, void *u) {
     Buf *b = (Buf *)u;
+    if (s_cancel) return 0;
     size_t L = sz * nm;
     if (b->n + L + 1 > b->cap) {
         size_t nc = b->cap ? b->cap * 2 : 256 * 1024;
@@ -348,6 +406,14 @@ static size_t buf_cb(char *p, size_t sz, size_t nm, void *u) {
     memcpy(b->d + b->n, p, L);
     b->n += L;
     b->d[b->n] = 0;
+    /* count stations as they arrive; a marker cut at the end is counted on the next call */
+    for (const char *q = b->d + b->seen; (q = strstr(q, "\"stationuuid\"")); q += 13) b->nst++;
+    b->seen = b->n > 12 ? b->n - 12 : 0;
+    if (b->nst) {
+        int got = b->nst < s_expect ? b->nst : s_expect;
+        s_pct = 5 + 85 * got / s_expect;
+        snprintf(s_msg, sizeof s_msg, "Downloading list: %d of %d", got, s_expect);
+    }
     return L;
 }
 
@@ -403,17 +469,13 @@ static void scan_main(void *arg) {
     CURLcode rc = CURLE_FAILED_INIT;
     long code = 0;
 
-    for (int h = 0; h < 4; h++) {
+    for (int h = 0; h < 4 && !s_cancel; h++) {
         char url[300];
-        snprintf(url, sizeof url,
-                 "https://%s/json/stations/search?countrycode=%s&codec=MP3&hidebroken=true"
-                 "&order=clickcount&reverse=true&limit=1000",
-                 hosts[h], s_country);
-        snprintf(s_msg, sizeof s_msg, "Contacting radio directory...");
-        b.n = 0;
+        s_pct = 1;
+        if (h) snprintf(s_msg, sizeof s_msg, "No answer, trying server %d of 4", h + 1);
+        else snprintf(s_msg, sizeof s_msg, "Connecting to radio directory");
         CURL *c = curl_easy_init();
         if (!c) break;
-        curl_easy_setopt(c, CURLOPT_URL, url);
         curl_easy_setopt(c, CURLOPT_USERAGENT, "MeerRadio/1.0 (Nintendo 3DS)");
         curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
         curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
@@ -424,24 +486,53 @@ static void scan_main(void *arg) {
         curl_easy_setopt(c, CURLOPT_TIMEOUT, 90L);
         curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, buf_cb);
         curl_easy_setopt(c, CURLOPT_WRITEDATA, &b);
+        curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, cancel_cb);
+
+        /* how many stations to expect, so the bar can move while the list downloads
+         * (same handle: the list request reuses the connection) */
+        snprintf(url, sizeof url, "https://%s/json/countrycodes/%s?hidebroken=true", hosts[h], s_country);
+        curl_easy_setopt(c, CURLOPT_URL, url);
+        b.n = b.seen = 0;
+        b.nst = 0;
+        if (b.d) b.d[0] = 0;   /* no stale text from a failed server */
+        s_expect = 1000;
+        rc = curl_easy_perform(c);
+        if (rc != CURLE_OK) { curl_easy_cleanup(c); continue; }   /* server unreachable: next one */
+        const char *k = b.d ? strstr(b.d, "\"stationcount\":") : NULL;
+        int cnt = k ? atoi(k + 15) : 0;
+        if (cnt > 0 && cnt < 1000) s_expect = cnt;
+        s_pct = 5;
+        snprintf(s_msg, sizeof s_msg, "Downloading list of %d stations", s_expect);
+
+        snprintf(url, sizeof url,
+                 "https://%s/json/stations/search?countrycode=%s&hidebroken=true"
+                 "&order=clickcount&reverse=true&limit=1000",
+                 hosts[h], s_country);
+        curl_easy_setopt(c, CURLOPT_URL, url);
+        b.n = b.seen = 0;
+        b.nst = 0;
+        if (b.d) b.d[0] = 0;
         rc = curl_easy_perform(c);
         curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
         curl_easy_cleanup(c);
         if (rc == CURLE_OK && code == 200 && b.n > 2) break;
     }
 
-    if (rc != CURLE_OK || code != 200 || !b.d) {
+    if (rc != CURLE_OK || code != 200 || !b.d || b.n <= 2) {
         snprintf(s_msg, sizeof s_msg, "Scan failed: %s", rc != CURLE_OK ? curl_easy_strerror(rc) : "server error");
         free(b.d);
         s_state = SCAN_FAILED;
         return;
     }
 
-    snprintf(s_msg, sizeof s_msg, "Reading stations...");
     s_nres = 0;
+    int checked = 0;
     const char *p = b.d;
     while ((p = strstr(p, "\"name\":\"")) && s_nres < MAX_STATIONS) {
         char raw[256], url[512];
+        s_pct = 90 + (int)(10 * (size_t)(p - b.d) / b.n);
+        snprintf(s_msg, sizeof s_msg, "Checking %d of %d for AM/FM", ++checked, b.nst);
         p = json_read(p + 8, raw, sizeof raw);
         const char *nx = strstr(p, "\"name\":\"");
         const char *u = strstr(p, "\"url_resolved\":\"");
@@ -454,6 +545,13 @@ static void scan_main(void *arg) {
         if (strncasecmp(url, "http", 4)) continue;
         size_t ul = strlen(url);
         if (ul >= 384 || (ul > 5 && !strcasecmp(url + ul - 5, ".m3u8"))) continue;
+        /* only what the player decodes; HLS streams are playlists of segments, not supported */
+        char codec[16] = "";
+        const char *cd = strstr(u, "\"codec\":\"");
+        if (cd && (!nx || cd < nx)) json_read(cd + 9, codec, sizeof codec);
+        if (strcasecmp(codec, "MP3") && strcasecmp(codec, "AAC") && strcasecmp(codec, "AAC+")) continue;
+        const char *hls = strstr(u, "\"hls\":1");
+        if (hls && (!nx || hls < nx)) continue;
 
         Station st;
         memset(&st, 0, sizeof st);
@@ -467,6 +565,7 @@ static void scan_main(void *arg) {
             if (!ft[0] || !parse_freq(ft, &st.band, &st.freq)) continue;
         }
         snprintf(st.url, sizeof st.url, "%s", url);
+        snprintf(st.country, sizeof st.country, "%s", s_country);
         st.scanned = true;
         if (is_dup(s_res, s_nres, &st)) continue;
         s_res[s_nres++] = st;
@@ -474,35 +573,28 @@ static void scan_main(void *arg) {
     }
     free(b.d);
 
-    FILE *f = fopen(SCANNED_FILE, "w");
+    snprintf(s_msg, sizeof s_msg, "Saving list");
+    char path[64];
+    cache_path(s_country, path, sizeof path);   /* the scanned country, even if another was picked meanwhile */
+    FILE *f = fopen(path, "w");
     if (f) {
-        fprintf(f, "# Found by SCAN (%s). This file is replaced on every scan.\n", s_country);
-        for (int i = 0; i < s_nres; i++) {
-            if (s_res[i].band == BAND_FM)
-                fprintf(f, "FM|%.1f|%s|%s\n", s_res[i].freq, s_res[i].name, s_res[i].url);
-            else
-                fprintf(f, "AM|%d|%s|%s\n", (int)s_res[i].freq, s_res[i].name, s_res[i].url);
-        }
+        fprintf(f, "# Found by SCAN (%s). SCAN replaces this file.\n", s_country);
+        for (int i = 0; i < s_nres; i++) put_line(f, "", &s_res[i]);
         fclose(f);
     }
     snprintf(s_msg, sizeof s_msg, "Found %d stations", s_nres);
+    s_pct = 100;
     s_state = SCAN_DONE;
 }
 
-/* Drops every scanned station (used when the country changes) */
-void scan_clear(void) {
-    int w = 0;
-    for (int i = 0; i < g_nst; i++)
-        if (!g_st[i].scanned) g_st[w++] = g_st[i];
-    g_nst = w;
-    remove(SCANNED_FILE);
-}
-
-bool scan_has_cache(void) {
-    FILE *f = fopen(SCANNED_FILE, "r");
-    if (!f) return false;
-    fclose(f);
-    return true;
+/* Swaps the scanned stations in memory for the saved scan of g_set.country (favourites stay) */
+bool scan_load(void) {
+    char path[64];
+    cache_path(g_set.country, path, sizeof path);
+    drop_scanned();
+    int n = load_file(path, true);
+    apply_favs();
+    return n >= 0;
 }
 
 void scan_start(void) {
@@ -512,6 +604,8 @@ void scan_start(void) {
     snprintf(s_country, sizeof s_country, "%s", g_set.country);
     s_found = 0;
     s_nres = 0;
+    s_pct = 0;
+    s_cancel = false;
     s_state = SCAN_RUNNING;
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
@@ -521,15 +615,16 @@ void scan_start(void) {
 
 ScanState scan_state(void) { return s_state; }
 int scan_found(void) { return s_found; }
+int scan_progress(void) { return s_pct; }
+void scan_cancel(void) { s_cancel = true; }
 const char *scan_msg(void) { return s_msg; }
 
 int scan_collect(void) {
     int added = 0;
+    /* the country was changed while this scan ran: its stations belong to the old one */
+    if (strcasecmp(s_country, g_set.country)) { s_state = SCAN_IDLE; return -1; }
     if (s_state == SCAN_DONE) {
-        int w = 0;
-        for (int i = 0; i < g_nst; i++)
-            if (!g_st[i].scanned) g_st[w++] = g_st[i];
-        g_nst = w;
+        drop_scanned();
         for (int i = 0; i < s_nres && g_nst < MAX_STATIONS; i++) {
             if (is_dup(g_st, g_nst, &s_res[i])) continue;
             g_st[g_nst++] = s_res[i];
@@ -541,8 +636,9 @@ int scan_collect(void) {
     return added;
 }
 
-/* Presets with a country only show when that country is picked */
+/* Stations with a country (presets, scans, favourites from a scan) only show in the FM/AM
+ * lists when that country is picked; the FAV list shows every favourite */
 bool station_shows(int idx) {
     const Station *st = &g_st[idx];
-    return st->scanned || !st->country[0] || !strcasecmp(st->country, g_set.country);
+    return !st->country[0] || !strcasecmp(st->country, g_set.country);
 }

@@ -4,9 +4,10 @@
  *  net thread (one per tune)  ->  ring buffer  ->  decoder thread  ->  NDSP
  *
  * The net thread uses libcurl (HTTP/HTTPS, redirects, Shoutcast/Icecast ICY
- * metadata, .pls/.m3u playlists). The decoder thread feeds libmpg123 and
- * queues PCM to the DSP. While a station is connecting or buffering the
- * decoder plays soft "tuning static" so switching feels like a real radio.
+ * metadata, .pls/.m3u playlists). The decoder thread feeds libmpg123 (MP3)
+ * or the Helix AAC decoder (aac.c) and queues PCM to the DSP. While a station
+ * is connecting or buffering the decoder plays soft "tuning static" so
+ * switching feels like a real radio.
  */
 #include <3ds.h>
 #include <curl/curl.h>
@@ -16,6 +17,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include "aac.h"
+#include "meta.h"
 #include "player.h"
 
 #define RING_SIZE   (512 * 1024)
@@ -40,6 +43,9 @@ static volatile bool g_static = true;
 static volatile bool g_quit = false;
 static volatile bool g_suspended = false;   /* HOME Menu / sleep: DSP belongs to the system */
 static char g_title[256];
+
+enum { CODEC_MP3 = 0, CODEC_AAC };
+static volatile int g_codec = CODEC_MP3;    /* codec of the bytes in the ring for g_gen */
 
 /* Old connections stuck in DNS or a slow connect can pile up when you flick
  * through stations quickly; cap them and start the newest when one frees up. */
@@ -100,6 +106,7 @@ typedef struct {
     u32 gen;
     char url[512];
     int kind;
+    int codec;
     char ctype[96];
     char unsup[64];
     int metaint;
@@ -112,16 +119,10 @@ typedef struct {
 } Session;
 
 static void set_title_from_meta(const char *meta) {
-    const char *p = strstr(meta, "StreamTitle='");
-    if (!p) return;
-    p += 13;
-    const char *e = strstr(p, "';");
-    if (!e) e = p + strlen(p);
-    size_t n = (size_t)(e - p);
-    if (n >= sizeof(g_title)) n = sizeof(g_title) - 1;
+    char t[sizeof g_title];
+    if (!icy_title(meta, t, sizeof t)) return;
     LightLock_Lock(&lock);
-    memcpy(g_title, p, n);
-    g_title[n] = 0;
+    memcpy(g_title, t, sizeof t);
     LightLock_Unlock(&lock);
 }
 
@@ -180,6 +181,9 @@ static bool ends_with_ci(const char *s, const char *suf) {
     return a >= b && strcasecmp(s + a - b, suf) == 0;
 }
 
+/* ADTS sync with layer 00, which an MP3 frame header never has */
+static bool looks_adts(const u8 *d, size_t n) { return n >= 2 && d[0] == 0xFF && (d[1] & 0xF6) == 0xF0; }
+
 static void decide_kind(Session *s, const u8 *d, size_t n) {
     const char *ct = s->ctype;
     char path[512];
@@ -188,12 +192,17 @@ static void decide_kind(Session *s, const u8 *d, size_t n) {
     if (q) *q = 0;
 
     if (strstr(ct, "mpegurl") || strstr(ct, "scpls") || strstr(ct, "x-pls")) { s->kind = K_PLAYLIST; return; }
-    if (strstr(ct, "aac") || strstr(ct, "mp4") || strstr(ct, "ogg") || strstr(ct, "opus") || strstr(ct, "flac")) {
+    if (strstr(ct, "aac")) { s->kind = K_AUDIO; s->codec = CODEC_AAC; return; }   /* audio/aac, audio/aacp */
+    if (strstr(ct, "mp4") || strstr(ct, "ogg") || strstr(ct, "opus") || strstr(ct, "flac")) {
         s->kind = K_UNSUPPORTED;
-        snprintf(s->unsup, sizeof s->unsup, "AAC/OGG stream - only MP3 is supported");
+        snprintf(s->unsup, sizeof s->unsup, "OGG/FLAC/MP4 stream - only MP3 and AAC are supported");
         return;
     }
-    if (strstr(ct, "audio/mpeg") || strstr(ct, "audio/mp3") || strstr(ct, "audio/x-mpeg")) { s->kind = K_AUDIO; return; }
+    if (strstr(ct, "audio/mpeg") || strstr(ct, "audio/mp3") || strstr(ct, "audio/x-mpeg")) {
+        s->kind = K_AUDIO;
+        if (looks_adts(d, n)) s->codec = CODEC_AAC;   /* AAC served as audio/mpeg */
+        return;
+    }
 
     if (ends_with_ci(path, ".pls") || ends_with_ci(path, ".m3u") || ends_with_ci(path, ".m3u8")) { s->kind = K_PLAYLIST; return; }
     if (n >= 10 && (!strncasecmp((const char *)d, "[playlist]", 10))) { s->kind = K_PLAYLIST; return; }
@@ -203,7 +212,8 @@ static void decide_kind(Session *s, const u8 *d, size_t n) {
         snprintf(s->unsup, sizeof s->unsup, "Not an audio stream (web page)");
         return;
     }
-    s->kind = K_AUDIO; /* unknown type: let mpg123 try */
+    s->kind = K_AUDIO; /* unknown type: let mpg123 try, unless it is plainly AAC */
+    if (looks_adts(d, n)) s->codec = CODEC_AAC;
 }
 
 static size_t hdr_cb(char *b, size_t sz, size_t nm, void *u) {
@@ -242,7 +252,14 @@ static size_t wr_cb(char *d, size_t sz, size_t nm, void *u) {
     if (s->gen != g_gen) return 0;
     if (s->kind == K_UNKNOWN) {
         decide_kind(s, (const u8 *)d, len);
-        if (s->kind == K_AUDIO) { s->audio_left = (size_t)s->metaint; s->mstate = 0; }
+        if (s->kind == K_AUDIO) {
+            s->audio_left = (size_t)s->metaint;
+            s->mstate = 0;
+            /* published before the first ring_write, so the decoder sees it with the data */
+            LightLock_Lock(&lock);
+            if (s->gen == g_gen) g_codec = s->codec;
+            LightLock_Unlock(&lock);
+        }
     }
     if (s->kind == K_PLAYLIST) {
         if (s->pl_len + len > 64 * 1024) return len; /* enough playlist read */
@@ -306,6 +323,7 @@ static void net_main(void *arg) {
         if (!c) { snprintf(err, sizeof err, "Network init failed"); break; }
         struct curl_slist *h = curl_slist_append(NULL, "Icy-MetaData: 1");
         s->kind = K_UNKNOWN;
+        s->codec = CODEC_MP3;
         s->metaint = 0;
         s->mstate = 0;
         s->audio_left = 0;
@@ -519,11 +537,39 @@ static void gen_static(int idx, s16 *out, int frames, int chans) {
     }
 }
 
+/* The AAC decoder copies mpg123's feed/read calls; these pick one and speak mpg123's codes. */
+static int dec_read(mpg123_handle *mh, AacStream *ad, bool aac, u8 *out, size_t n, size_t *done) {
+    if (!aac) return mpg123_read(mh, out, n, done);
+    switch (aac_read(ad, out, n, done)) {
+        case AAC_OK:         return MPG123_OK;
+        case AAC_NEED_MORE:  return MPG123_NEED_MORE;
+        case AAC_NEW_FORMAT: return MPG123_NEW_FORMAT;
+        default:             return MPG123_ERR;
+    }
+}
+
+static void dec_feed(mpg123_handle *mh, AacStream *ad, bool aac, const u8 *d, size_t n) {
+    if (aac) aac_feed(ad, d, n);
+    else mpg123_feed(mh, d, n);
+}
+
+static void dec_format(mpg123_handle *mh, AacStream *ad, bool aac, long *rate, int *chans) {
+    if (aac) {
+        int r;
+        aac_format(ad, &r, chans);
+        *rate = r;
+    } else {
+        int enc;
+        mpg123_getformat(mh, rate, chans, &enc);
+    }
+}
+
 static void dec_main(void *arg) {
     (void)arg;
     int err = 0;
     mpg123_handle *mh = mpg123_new(NULL, &err);
     if (!mh) return;
+    AacStream *ad = aac_new();
     mpg123_param(mh, MPG123_ADD_FLAGS, MPG123_QUIET, 0.0);
     mpg123_format_none(mh);
     const long *rates;
@@ -536,6 +582,7 @@ static void dec_main(void *arg) {
     u32 my_gen = 0;
     int rate = 44100, chans = 2;
     bool fmt_known = false, prebuf = true;
+    bool codec_known = false, aac = false;
     int errs = 0, cur = 0;
     static u8 inbuf[4096];
 
@@ -551,6 +598,7 @@ static void dec_main(void *arg) {
             clear_bufs();
             prebuf = true;
             fmt_known = false;
+            codec_known = false;
             errs = 0;
             cur = 0;
             auto_level_reset();
@@ -568,10 +616,12 @@ static void dec_main(void *arg) {
         if (prebuf) {
             size_t cnt;
             bool nd, got;
+            int codec;
             LightLock_Lock(&lock);
             cnt = r_count;
             nd = g_net_done;
             got = g_got_data;
+            codec = g_codec;
             LightLock_Unlock(&lock);
             if (nd && cnt == 0) {
                 g_active = false;
@@ -581,6 +631,19 @@ static void dec_main(void *arg) {
             }
             if (cnt >= PREBUF || (nd && cnt > 0)) {
                 prebuf = false;
+                if (!codec_known) {          /* first data of this station: the codec is set by now */
+                    codec_known = true;
+                    aac = codec == CODEC_AAC;
+                    if (aac) {
+                        if (!ad) {
+                            snprintf(g_err, sizeof g_err, "Out of memory");
+                            g_active = false;
+                            g_state = PS_ERROR;
+                            continue;
+                        }
+                        aac_reset(ad);
+                    }
+                }
             } else {
                 g_pct = (int)(cnt * 100 / PREBUF);
                 g_state = got ? PS_BUFFERING : PS_CONNECTING;
@@ -599,12 +662,15 @@ static void dec_main(void *arg) {
         bool underrun = false;
         while (got < want && g_gen == my_gen && g_active) {
             size_t done = 0;
-            int r = mpg123_read(mh, (unsigned char *)out + got, want - got, &done);
+            int r = dec_read(mh, ad, aac, (u8 *)out + got, want - got, &done);
             got += done;
-            if (r == MPG123_NEW_FORMAT) {
+            /* mpg123 skips NEW_FORMAT when a station has the same format as the last MP3 it
+             * decoded, but an AAC station in between may have set the DSP to another rate or
+             * to mono (stereo then played slow and an octave down): check on first data too */
+            if (r == MPG123_NEW_FORMAT || (done && !fmt_known)) {
                 long rt;
-                int ch, enc;
-                mpg123_getformat(mh, &rt, &ch, &enc);
+                int ch;
+                dec_format(mh, ad, aac, &rt, &ch);
                 if (!fmt_known || rt != rate || ch != chans) {
                     rate = (int)rt;
                     chans = ch;
@@ -620,7 +686,7 @@ static void dec_main(void *arg) {
             if (r == MPG123_NEED_MORE) {
                 size_t k = ring_read(inbuf, sizeof inbuf);
                 if (k == 0) { underrun = true; break; }
-                mpg123_feed(mh, inbuf, k);
+                dec_feed(mh, ad, aac, inbuf, k);
                 continue;
             }
             if (r == MPG123_OK || r == MPG123_DONE) { errs = 0; continue; }
@@ -630,9 +696,12 @@ static void dec_main(void *arg) {
                 g_state = PS_ERROR;
                 break;
             }
+            /* AAC drops the bad frame and asks for bytes itself (NEED_MORE); feeding here
+             * would pile data up in its input buffer */
+            if (aac) continue;
             size_t k = ring_read(inbuf, sizeof inbuf);
             if (k == 0) { underrun = true; break; }
-            mpg123_feed(mh, inbuf, k);
+            dec_feed(mh, ad, aac, inbuf, k);
         }
         if (g_gen != my_gen || !g_active) continue;
 
@@ -648,6 +717,7 @@ static void dec_main(void *arg) {
         if (underrun) prebuf = true;
     }
     mpg123_delete(mh);
+    aac_free(ad);
 }
 
 /* ------------------------------------------------------------------ API */
@@ -683,7 +753,7 @@ bool player_init(void) {
     return dec_thread != NULL;
 }
 
-void player_exit(void) {
+bool player_exit(void) {
     player_stop();
     g_quit = true;
     if (dec_thread) {
@@ -695,11 +765,15 @@ void player_exit(void) {
         ndspExit();
     }
     if (pcm) linearFree(pcm);
-    /* net threads are detached; give them a moment to notice */
-    svcSleepThread(200 * 1000000LL);
-    curl_global_cleanup();
+    /* Net threads are detached. They stop at curl's next callback (within about a second),
+     * but must be out of libcurl before it and the sockets service go away: one still
+     * closing a stream when socExit ran crashed the console on exit. */
+    for (int i = 0; i < 300 && g_net_alive > 0; i++) svcSleepThread(10 * 1000000LL);
+    bool idle = g_net_alive == 0;
+    if (idle) curl_global_cleanup();
     mpg123_exit();
     free(ring);
+    return idle;
 }
 
 static void start_net(const char *url) {

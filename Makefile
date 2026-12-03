@@ -14,9 +14,9 @@ include $(DEVKITARM)/3ds_rules
 
 TARGET          :=  MeerRadio
 BUILD           :=  build
-SOURCES         :=  source
+SOURCES         :=  source source/helix-aac
 DATA            :=
-INCLUDES        :=  source
+INCLUDES        :=  source source/helix-aac
 
 APP_TITLE       :=  Meer Radio
 APP_DESCRIPTION :=  AM/FM radio for 3DS
@@ -31,7 +31,7 @@ VERSION_MICRO   :=  0
 ARCH    :=  -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
 
 CFLAGS  :=  -g -Wall -O2 -mword-relocations -ffunction-sections $(ARCH)
-CFLAGS  +=  $(INCLUDE) -D__3DS__
+CFLAGS  +=  $(INCLUDE) -D__3DS__ -DUSE_DEFAULT_STDLIB
 CXXFLAGS:=  $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++11
 ASFLAGS :=  -g $(ARCH)
 LDFLAGS  =  -specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)

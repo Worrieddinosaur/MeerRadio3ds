@@ -36,12 +36,14 @@ bool station_shows(int idx);
 void station_toggle_fav(int idx);
 void fold_ascii(const char *in, char *out, size_t n);
 bool parse_freq(const char *name, Band *band, float *freq);
+bool station_matches(const Station *s, const char *query);   /* search.c */
 
 typedef enum { SCAN_IDLE, SCAN_RUNNING, SCAN_DONE, SCAN_FAILED } ScanState;
-bool        scan_has_cache(void);
-void        scan_clear(void);
+bool        scan_load(void);        /* show g_set.country's saved scan; false: none yet */
 void        scan_start(void);
 ScanState   scan_state(void);
 int         scan_found(void);
+int         scan_progress(void);  /* 0-100 */
+void        scan_cancel(void);    /* a running scan stops at its next chunk */
 const char *scan_msg(void);
-int         scan_collect(void);   /* merge finished scan into g_st, returns stations added */
+int         scan_collect(void);   /* merge finished scan into g_st, returns stations added (-1: was for another country, its file is saved but not shown) */

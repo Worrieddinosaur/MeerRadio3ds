@@ -47,6 +47,8 @@ Meer Radio then shows up on your HOME Menu.
 
 The 3DS has no AM/FM radio chip, so Meer Radio plays real AM and FM stations from their internet streams over Wi-Fi. Every station sits at its real frequency on the dial.
 
+Meer Radio waits for the console to be on Wi-Fi before it tunes in or scans: open it before the 3DS has connected, or lose the signal while listening, and the station starts (again) once the connection is back. The signal bars at the top turn red while there's no connection.
+
 ## Features
 
 | | |
@@ -57,7 +59,7 @@ The 3DS has no AM/FM radio chip, so Meer Radio plays real AM and FM stations fro
 | 📊 **Visualizer** | 16-band spectrum meter with peak caps and a speaker grille that pulses with the bass |
 | 🌫️ **Tuning static** | Soft static while a station locks on, like a real radio |
 | 🎧 **Lid closed** | Keeps playing with the lid shut when headphones are plugged in (the 3DS turns its speakers off when closed) |
-| 💾 **Remembers** | Volume, favorites, country and your last station |
+| 💾 **Remembers** | Volume, favorites, country and your last station. Favorites stay in FAV whatever country is picked |
 
 ## Controls
 
@@ -66,17 +68,18 @@ The 3DS has no AM/FM radio chip, so Meer Radio plays real AM and FM stations fro
 | D-Pad ◀ ▶ | Previous / next station |
 | D-Pad ▲ ▼ | Move through the list |
 | A | Play the selected station (press again to stop) |
-| B | Stop |
+| B | Stop (while searching: clear the search) |
 | X | Favorite on/off |
 | Y | Switch band: FM, AM, FAV |
 | L / R | Volume down / up |
 | SELECT (on its own) | Screens off (any button turns them back on). Luma's L + Down + SELECT still opens Rosalina |
 | START | Exit |
 | Touch | Tap stations, tabs and buttons. Drag the list to scroll |
+| SEARCH box | Find stations by name or frequency across FM and AM: `rock`, `89.1`, `89`, `fm 98`. Tap a tab to leave the search |
 
 ## Picking your country
 
-On first launch Meer Radio picks your country from your 3DS's system settings and scans its stations. To change it, tap the country button at the top of the touch screen and pick from the list (Philippines, Chile, Sweden, Brazil and 75 more). Picking a country clears the old stations and scans the new ones.
+On first launch Meer Radio picks your country from your 3DS's system settings and scans its stations. To change it, tap the country button at the top of the touch screen and pick from the list (Philippines, Chile, Sweden, Brazil and 75 more). Picking a country swaps in its stations. Each country's scan is saved on the SD card, so going back to a country shows its stations at once, without downloading. Tap **SCAN** to download a fresh list for the current country.
 
 Only stations with a frequency in their name or tags show up, so some countries have more than others.
 
@@ -89,14 +92,14 @@ FM|90.3|KEXP Seattle|https://kexp-mp3-128.streamguys1.com/kexp128.mp3
 AM|580|My Station|http://example.com/stream.mp3
 ```
 
-Streams need to be **MP3** (plain HTTP/HTTPS, Shoutcast/Icecast, or a .pls/.m3u that points to one). AAC and HLS (.m3u8) streams aren't supported yet, so some big commercial stations won't appear after a scan.
+Streams need to be **MP3 or AAC** (AAC-LC or HE-AAC, plain HTTP/HTTPS, Shoutcast/Icecast, or a .pls/.m3u that points to one). HE-AAC v2 streams play in mono. HLS (.m3u8) streams aren't supported yet, so some big commercial stations won't appear after a scan.
 
 ### Files on your SD card
 
 | File | What it is |
 |---|---|
 | `/3ds/MeerRadio/stations.txt` | Your station list, edit freely |
-| `/3ds/MeerRadio/scanned.txt` | Stations from the last SCAN, replaced on every scan |
+| `/3ds/MeerRadio/scanned_XX.txt` | Stations SCAN found for country XX (e.g. `scanned_BR.txt`). SCAN replaces it; delete it to scan that country again next time |
 | `/3ds/MeerRadio/settings.txt` | Volume, country, favorites and last station. Set `static=0` to turn off tuning static |
 | `/3ds/MeerRadio/log.txt` | What the app was doing, handy to attach to a bug report |
 

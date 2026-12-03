@@ -1,4 +1,5 @@
 #include <citro2d.h>
+#include <math.h>
 #include <string.h>
 #include "ui.h"
 
@@ -58,8 +59,11 @@ static const char *icons[IC_COUNT][11] = {
 void ui_init(void) {}
 
 void ui_rect(float x, float y, float w, float h, u32 c) {
-    if (w <= 0 || h <= 0) return;
-    C2D_DrawRectSolid(x, y, 0.5f, w, h, c);
+    /* whole pixels: an edge on a pixel centre (centred text lands on x.5) rasterizes either way,
+     * so 1-px glyph columns drop out or double and small text turns unreadable */
+    float x0 = roundf(x), y0 = roundf(y), x1 = roundf(x + w), y1 = roundf(y + h);
+    if (x1 <= x0 || y1 <= y0) return;
+    C2D_DrawRectSolid(x0, y0, 0.5f, x1 - x0, y1 - y0, c);
 }
 
 void ui_frame(float x, float y, float w, float h, int t, u32 c) {

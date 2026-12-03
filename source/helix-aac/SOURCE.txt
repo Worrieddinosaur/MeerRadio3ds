@@ -1,0 +1,13 @@
+Helix fixed-point HE-AAC decoder (RealNetworks, RPSL/RCSL - see LICENSE.txt).
+
+The .c/.h files come from https://github.com/pschatzmann/codec-helix
+commit f6e55a307c7577c5e3dfe1bf424a61075235fa08, src/libhelix-aac/,
+which adds bounds checks against corrupt streams to the original code.
+
+Local changes for Meer Radio:
+ - assembly.h: ARM builds use the portable C branch (that copy disabled
+   the old ARM inline-assembly branch).
+ - noiseless.c: DecodeGainControlInfo no longer writes past its arrays
+   when a corrupt frame sets maxBand to 3.
+ - ConfigHelix.h, utils/helix_pgm.h, utils/helix_memory.h: minimal
+   stand-ins for codec-helix's Arduino headers.
