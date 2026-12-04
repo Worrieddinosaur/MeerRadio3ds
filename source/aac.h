@@ -21,3 +21,4 @@ void aac_reset(AacStream *a);                     /* call when a new stream star
 void aac_feed(AacStream *a, const unsigned char *d, size_t n);
 int  aac_read(AacStream *a, unsigned char *out, size_t n, size_t *done);
 void aac_format(const AacStream *a, int *rate, int *chans);
+int  aac_sbr(const AacStream *a);                 /* 1: HE-AAC, the highs are rebuilt by SBR */

@@ -398,7 +398,9 @@ static void apply_mix(void) {
 
 static void configure(int rate, int chans) {
     ndspChnReset(CH);
-    ndspChnSetInterp(CH, NDSP_INTERP_LINEAR);
+    /* the DSP runs at ~32.7 kHz; polyphase filters what lies above that when it resamples,
+     * where linear folds it back down as hiss */
+    ndspChnSetInterp(CH, NDSP_INTERP_POLYPHASE);
     ndspChnSetRate(CH, (float)rate);
     ndspChnSetFormat(CH, chans == 2 ? NDSP_FORMAT_STEREO_PCM16 : NDSP_FORMAT_MONO_PCM16);
     apply_mix();
@@ -446,6 +448,43 @@ static void compute_levels(int idx, const s16 *s, size_t frames, int chans, int 
         if (lv < 0) lv = 0;
         if (lv > 1) lv = 1;
         levels[idx][b] = lv;
+    }
+}
+
+/* --------------------------------------------------------- treble cut
+ * HE-AAC (SBR) rebuilds everything above ~10 kHz from noise and a few
+ * parameters; at the 32-64 kbps radio streams use, that is heard as hiss.
+ * A gentle high shelf (-8 dB from about 10 kHz, RBJ cookbook, S = 1)
+ * softens it and leaves the core band alone. MP3 and plain AAC pass as is.
+ */
+static bool  tc_on = false;
+static float tc_b0, tc_b1, tc_b2, tc_a1, tc_a2, tc_z[2][2];
+
+static void treble_cut_setup(bool on, int rate) {
+    memset(tc_z, 0, sizeof tc_z);
+    tc_on = on && rate >= 32000;
+    if (!tc_on) return;
+    const float A = powf(10.0f, -8.0f / 40.0f), w = 2.0f * (float)M_PI * 10000.0f / (float)rate;
+    const float cw = cosf(w), sa = 2.0f * sqrtf(A) * sinf(w) / 2.0f * sqrtf(2.0f);
+    const float a0 = (A + 1) - (A - 1) * cw + sa;
+    tc_b0 = A * ((A + 1) + (A - 1) * cw + sa) / a0;
+    tc_b1 = -2 * A * ((A - 1) + (A + 1) * cw) / a0;
+    tc_b2 = A * ((A + 1) + (A - 1) * cw - sa) / a0;
+    tc_a1 = 2 * ((A - 1) - (A + 1) * cw) / a0;
+    tc_a2 = ((A + 1) - (A - 1) * cw - sa) / a0;
+}
+
+static void treble_cut(s16 *s, size_t frames, int chans) {
+    for (int c = 0; c < chans && c < 2; c++) {
+        float z1 = tc_z[c][0], z2 = tc_z[c][1];
+        for (size_t i = 0; i < frames; i++) {
+            float x = s[i * chans + c], y = tc_b0 * x + z1;   /* transposed direct form II */
+            z1 = tc_b1 * x - tc_a1 * y + z2;
+            z2 = tc_b2 * x - tc_a2 * y;
+            s[i * chans + c] = (s16)(y > 32767.0f ? 32767.0f : y < -32768.0f ? -32768.0f : y);
+        }
+        tc_z[c][0] = z1;
+        tc_z[c][1] = z2;
     }
 }
 
@@ -602,6 +641,7 @@ static void dec_main(void *arg) {
             errs = 0;
             cur = 0;
             auto_level_reset();
+            treble_cut_setup(false, 0);
             if (!g_active) g_state = PS_STOPPED;
         }
         if (!g_active) { svcSleepThread(10 * 1000000LL); continue; }
@@ -679,6 +719,7 @@ static void dec_main(void *arg) {
                     want = (size_t)FRAMES * chans * 2;
                     got = 0;
                 }
+                treble_cut_setup(aac && aac_sbr(ad), rate);
                 fmt_known = true;
                 g_chans = chans;
                 continue;
@@ -708,6 +749,7 @@ static void dec_main(void *arg) {
         /* after a clear_bufs() the current slot may have been reset; that's fine */
         size_t frames = got / ((size_t)chans * 2);
         if (frames > 0) {
+            if (tc_on) treble_cut(out, frames, chans);
             auto_level(out, frames, chans, rate);
             compute_levels(cur, out, frames, chans, rate);
             queue_buf(cur, frames, chans);

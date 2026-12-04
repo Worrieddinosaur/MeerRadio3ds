@@ -26,6 +26,7 @@ struct AacStream {
     short pcm[PCM_MAX];
     size_t pcm_pos, pcm_len;             /* in bytes */
     int rate, chans;
+    int sbr;
     int synced;
 };
 
@@ -42,7 +43,7 @@ void aac_reset(AacStream *a) {
     if (a->h) AACFreeDecoder(a->h);
     a->h = AACInitDecoder();
     a->in_pos = a->in_len = a->pcm_pos = a->pcm_len = 0;
-    a->rate = a->chans = 0;
+    a->rate = a->chans = a->sbr = 0;
     a->synced = 0;
 }
 
@@ -103,6 +104,7 @@ static int decode_frame(AacStream *a) {
         if (fi.sampRateOut != a->rate || fi.nChans != a->chans) {
             a->rate = fi.sampRateOut;
             a->chans = fi.nChans;
+            a->sbr = fi.sampRateOut > fi.sampRateCore;
             return AAC_NEW_FORMAT;
         }
         return AAC_OK;
@@ -129,3 +131,5 @@ void aac_format(const AacStream *a, int *rate, int *chans) {
     *rate = a->rate;
     *chans = a->chans;
 }
+
+int aac_sbr(const AacStream *a) { return a->sbr; }
