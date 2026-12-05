@@ -34,6 +34,7 @@ typedef enum {
 
 void ui_init(void);
 void ui_rect(float x, float y, float w, float h, u32 c);
+void ui_set_shift(float dx);   /* moves everything drawn after it sideways: one eye's view in 3D */
 void ui_frame(float x, float y, float w, float h, int t, u32 c);
 void ui_bevel(float x, float y, float w, float h, u32 face, u32 hi, u32 lo);
 int  ui_text_w(const char *s, int scale);

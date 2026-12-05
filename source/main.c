@@ -40,7 +40,11 @@
 #define TB_W    58
 #define TB_H    42
 
-static C3D_RenderTarget *top, *bot;
+static C3D_RenderTarget *top, *top_r, *bot;
+static float eye3d = 0;   /* 3D slider for the eye being drawn: -s left, +s right, 0 flat */
+
+/* depth in pixels per eye with the 3D slider up: > 0 sits behind the screen, < 0 pops out */
+static void depth(float z) { ui_set_shift(eye3d * z); }
 
 /* --- app state ---------------------------------------------------------- */
 static int   view[MAX_STATIONS];
@@ -591,6 +595,10 @@ static void draw_grille_vis(float dt) {
     const float VX = 206, VY = 180, VW = 184, VH = 56;
     ui_rect(VX, VY, VW, VH, C_BLACK);
     ui_rect(VX + 2, VY + 2, VW - 4, VH - 4, LCD_BG);
+    /* only the bars stand out in 3D: solid blocks fuse cleanly, where the 1-px text and the
+     * repeating scanlines and grille dots blur through the parallax barrier. Under half the
+     * 11-px bar pitch, so the eyes can't pair a bar with its neighbour. */
+    depth(-2);
     const int SEGS = 12;
     for (int b = 0; b < VIS_BANDS; b++) {
         float bx = VX + 6 + b * 11;
@@ -603,6 +611,7 @@ static void draw_grille_vis(float dt) {
         int pk = (int)(peak[b] * SEGS + 0.5f);
         if (pk > 0) ui_rect(bx, VY + VH - 6 - pk * 4, 9, 1, C_WHITE);
     }
+    depth(0);
 }
 
 static void draw_toast(void) {
@@ -967,10 +976,12 @@ static void handle_touch(u32 kd, u32 kh, u32 ku) {
 int main(void) {
     osSetSpeedupEnable(true);
     gfxInitDefault();
+    gfxSet3D(true);       /* the top screen gets a right-eye image while the 3D slider is up */
     C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
-    C2D_Init(12000);
+    C2D_Init(24000);      /* room for the top screen drawn twice */
     C2D_Prepare();
     top = C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
+    top_r = C2D_CreateScreenTarget(GFX_TOP, GFX_RIGHT);
     bot = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
 
     ptmuInit();
@@ -1170,9 +1181,19 @@ int main(void) {
         if (toast_t > 0) toast_t -= dt;
 
         C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+        float s3d = osGet3DSliderState();
         C2D_TargetClear(top, C_BLACK);
         C2D_SceneBegin(top);
+        eye3d = -s3d;
         draw_top(dt);
+        if (s3d > 0) {        /* right eye; dt 0 so the animations step once a frame */
+            C2D_TargetClear(top_r, C_BLACK);
+            C2D_SceneBegin(top_r);
+            eye3d = s3d;
+            draw_top(0);
+        }
+        eye3d = 0;
+        ui_set_shift(0);
         C2D_TargetClear(bot, C_BLACK);
         C2D_SceneBegin(bot);
         draw_bottom();
