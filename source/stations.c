@@ -19,6 +19,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include "meta.h"
 #include "stations.h"
 
 #define STATIONS_FILE APP_DIR "/stations.txt"
@@ -279,6 +280,7 @@ static void settings_load(void) {
     g_set.static_on = true;
     nfavs = 0;
     FILE *f = fopen(SETTINGS_FILE, "r");
+    if (!f) f = fopen(SETTINGS_FILE ".tmp", "r");   /* cut off between settings_save's remove and rename */
     if (!f) { g_first_run = true; return; }
     char line[600];
     while (fgets(line, sizeof line, f)) {
@@ -304,8 +306,9 @@ static void settings_load(void) {
     if (g_set.volume < 0 || g_set.volume > 1) g_set.volume = 0.8f;
 }
 
+/* written aside and swapped in: a power cut mid-write must not leave the favourites in an empty file */
 void settings_save(void) {
-    FILE *f = fopen(SETTINGS_FILE, "w");
+    FILE *f = fopen(SETTINGS_FILE ".tmp", "w");
     if (!f) return;
     fprintf(f, "volume=%.2f\ncountry=%s\nstatic=%d\nlast=%s\n", g_set.volume, g_set.country,
             g_set.static_on ? 1 : 0, g_set.last);
@@ -313,7 +316,10 @@ void settings_save(void) {
         if (favs[j].name[0]) put_line(f, "fav=", &favs[j]);
         else fprintf(f, "fav=%s\n", favs[j].url);
     }
-    fclose(f);
+    bool ok = !ferror(f);
+    if (fclose(f) != 0 || !ok) return;
+    remove(SETTINGS_FILE);                     /* the SD card's rename won't replace a file */
+    rename(SETTINGS_FILE ".tmp", SETTINGS_FILE);
 }
 
 void stations_init(void) {
@@ -362,11 +368,11 @@ static void cache_path(const char *cc, char *out, size_t n) {
     snprintf(out, n, APP_DIR "/scanned_%s.txt", c);
 }
 
-/* scanned stations leave memory with their country, favourites stay */
+/* scanned stations leave memory with their country; favourites and the tuned one stay */
 static void drop_scanned(void) {
     int w = 0;
     for (int i = 0; i < g_nst; i++)
-        if (!g_st[i].scanned || g_st[i].fav) g_st[w++] = g_st[i];
+        if (!g_st[i].scanned || g_st[i].fav || !strcmp(g_st[i].url, g_set.last)) g_st[w++] = g_st[i];
     g_nst = w;
 }
 
@@ -417,19 +423,6 @@ static size_t buf_cb(char *p, size_t sz, size_t nm, void *u) {
     return L;
 }
 
-static void utf8_put(char *out, size_t *o, size_t n, unsigned cp) {
-    if (cp < 0x80) { if (*o + 1 < n) out[(*o)++] = (char)cp; }
-    else if (cp < 0x800) {
-        if (*o + 2 < n) { out[(*o)++] = (char)(0xC0 | (cp >> 6)); out[(*o)++] = (char)(0x80 | (cp & 0x3F)); }
-    } else {
-        if (*o + 3 < n) {
-            out[(*o)++] = (char)(0xE0 | (cp >> 12));
-            out[(*o)++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-            out[(*o)++] = (char)(0x80 | (cp & 0x3F));
-        }
-    }
-}
-
 /* reads a JSON string body (p points just after the opening quote) */
 static const char *json_read(const char *p, char *out, size_t n) {
     size_t o = 0;
@@ -445,7 +438,7 @@ static const char *json_read(const char *p, char *out, size_t n) {
                         char h = *p;
                         cp = cp * 16 + (unsigned)(isdigit((unsigned char)h) ? h - '0' : (tolower((unsigned char)h) - 'a' + 10));
                     }
-                    utf8_put(out, &o, n, cp);
+                    put_utf8(out, &o, n, cp);
                     break;
                 }
                 default: if (o + 1 < n) out[o++] = c; break;
@@ -520,7 +513,8 @@ static void scan_main(void *arg) {
     }
 
     if (rc != CURLE_OK || code != 200 || !b.d || b.n <= 2) {
-        snprintf(s_msg, sizeof s_msg, "Scan failed: %s", rc != CURLE_OK ? curl_easy_strerror(rc) : "server error");
+        if (s_cancel) snprintf(s_msg, sizeof s_msg, "Scan cancelled");
+        else snprintf(s_msg, sizeof s_msg, "Scan failed: %s", rc != CURLE_OK ? curl_easy_strerror(rc) : "server error");
         free(b.d);
         s_state = SCAN_FAILED;
         return;

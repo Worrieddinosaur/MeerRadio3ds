@@ -2,11 +2,73 @@
  * Host-side check for source/meta.c (runs on a PC, not the 3DS).
  *
  *   gcc -Isource test/meta_test.c source/meta.c -o meta_test && ./meta_test
+ *
+ * Also the ICY splitter (audio and metadata blocks woven into one stream, cut anywhere
+ * by the network) and the playlist reader.
  */
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
 #include "meta.h"
+
+/* icy_split callbacks: collect what comes out */
+static char audio_out[64], meta_out[256];
+static size_t audio_n;
+static int metas, stop_after = -1;
+
+static bool on_audio(void *u, const unsigned char *p, size_t n) {
+    (void)u;
+    if (stop_after >= 0 && audio_n + n > (size_t)stop_after) return false;
+    memcpy(audio_out + audio_n, p, n);
+    audio_n += n;
+    return true;
+}
+
+static void on_meta(void *u, const char *block) {
+    (void)u;
+    snprintf(meta_out, sizeof meta_out, "%s", block);
+    metas++;
+}
+
+/* feeds the stream in two pieces cut at `cut` (or byte by byte when cut < 0) */
+static bool split(const unsigned char *d, size_t n, int metaint, int cut) {
+    static IcySplit c;
+    icy_start(&c, metaint);
+    audio_n = 0; metas = 0; meta_out[0] = 0;
+    if (cut < 0) {
+        for (size_t i = 0; i < n; i++) if (!icy_split(&c, d + i, 1, on_audio, on_meta, NULL)) return false;
+        return true;
+    }
+    return icy_split(&c, d, (size_t)cut, on_audio, on_meta, NULL) &&
+           icy_split(&c, d + cut, n - (size_t)cut, on_audio, on_meta, NULL);
+}
+
+static void check_icy(void) {
+    /* 8 audio bytes, a 16-byte title block, 8 audio bytes, an empty block, 4 audio bytes */
+    static const unsigned char s[] = "AAAAAAAA\001StreamTitle='X';BBBBBBBB\000CCCC";
+    size_t n = sizeof s - 1;
+    for (int cut = -1; cut <= (int)n; cut++) {
+        assert(split(s, n, 8, cut));
+        assert(audio_n == 20 && !memcmp(audio_out, "AAAAAAAABBBBBBBBCCCC", 20));
+        assert(metas == 1 && !strcmp(meta_out, "StreamTitle='X';"));
+    }
+    /* no metaint: everything is audio */
+    assert(split(s, 12, 0, 5) && audio_n == 12 && metas == 0);
+    /* the player gave up (station changed): stop right there */
+    stop_after = 10;
+    assert(!split(s, n, 8, -1) && audio_n == 10);
+    stop_after = -1;
+}
+
+static void check_playlist(void) {
+    char url[128];
+    assert(parse_playlist("[playlist]\nNumberOfEntries=1\nFile1=http://a.b/live\nTitle1=x\n", url, sizeof url) == 1 &&
+           !strcmp(url, "http://a.b/live"));
+    assert(parse_playlist("#EXTM3U\r\n#EXTINF:-1,Radio\r\n  https://c.d/s.mp3 \t\r\n", url, sizeof url) == 1 &&
+           !strcmp(url, "https://c.d/s.mp3"));
+    assert(parse_playlist("#EXTM3U\n#EXT-X-VERSION:3\nhttps://e.f/seg1.ts\n", url, sizeof url) == 2);   /* HLS */
+    assert(parse_playlist("no stream here\n", url, sizeof url) == 0 && parse_playlist(NULL, url, sizeof url) == 0);
+}
 
 static void check(const char *meta, const char *want) {
     char t[256] = "unchanged";
@@ -16,6 +78,9 @@ static void check(const char *meta, const char *want) {
 }
 
 int main(void) {
+    check_icy();
+    check_playlist();
+
     /* plain Shoutcast title */
     check("StreamTitle='Deep Purple - Smoke On The Water';StreamUrl='';", "Deep Purple - Smoke On The Water");
     check("StreamTitle='';", "");

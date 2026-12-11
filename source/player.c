@@ -109,16 +109,14 @@ typedef struct {
     int codec;
     char ctype[96];
     char unsup[64];
-    int metaint;
-    int mstate;            /* 0 audio, 1 meta length byte, 2 meta body */
-    size_t audio_left;
-    size_t meta_left, meta_pos;
-    char meta[4096 + 1];
+    int metaint;           /* from the icy-metaint header */
+    IcySplit icy;
     char *pl;
     size_t pl_len;
 } Session;
 
-static void set_title_from_meta(const char *meta) {
+static void set_title_from_meta(void *u, const char *meta) {
+    (void)u;
     char t[sizeof g_title];
     if (!icy_title(meta, t, sizeof t)) return;
     LightLock_Lock(&lock);
@@ -126,52 +124,14 @@ static void set_title_from_meta(const char *meta) {
     LightLock_Unlock(&lock);
 }
 
-static bool push_audio(Session *s, const u8 *p, size_t n) {
+static bool push_audio(void *u, const u8 *p, size_t n) {
+    Session *s = (Session *)u;
     while (n) {
         int k = ring_write(p, n, s->gen);
         if (k < 0) return false;
         p += k;
         n -= (size_t)k;
         if (n) svcSleepThread(20 * 1000000LL);
-    }
-    return true;
-}
-
-static bool icy_process(Session *s, const u8 *d, size_t n) {
-    size_t i = 0;
-    if (s->metaint <= 0) return push_audio(s, d, n);
-    while (i < n) {
-        if (s->mstate == 0) {
-            size_t k = n - i;
-            if (k > s->audio_left) k = s->audio_left;
-            if (k && !push_audio(s, d + i, k)) return false;
-            i += k;
-            s->audio_left -= k;
-            if (s->audio_left == 0) s->mstate = 1;
-        } else if (s->mstate == 1) {
-            size_t len = (size_t)d[i++] * 16;
-            if (len == 0) {
-                s->audio_left = (size_t)s->metaint;
-                s->mstate = 0;
-            } else {
-                s->meta_left = len;
-                s->meta_pos = 0;
-                s->mstate = 2;
-            }
-        } else {
-            size_t k = n - i;
-            if (k > s->meta_left) k = s->meta_left;
-            if (s->meta_pos + k <= 4096) memcpy(s->meta + s->meta_pos, d + i, k);
-            s->meta_pos += k;
-            s->meta_left -= k;
-            i += k;
-            if (s->meta_left == 0) {
-                s->meta[s->meta_pos < 4096 ? s->meta_pos : 4096] = 0;
-                set_title_from_meta(s->meta);
-                s->audio_left = (size_t)s->metaint;
-                s->mstate = 0;
-            }
-        }
     }
     return true;
 }
@@ -241,7 +201,7 @@ static size_t hdr_cb(char *b, size_t sz, size_t nm, void *u) {
         s->metaint = atoi(line + 12);
     } else if (!strncasecmp(line, "icy-br:", 7)) {
         int br = atoi(line + 7);
-        if (br > 0 && br < 1000) g_bitrate = br;
+        if (br > 0 && br < 1000 && s->gen == g_gen) g_bitrate = br;   /* not from a replaced connection */
     }
     return len;
 }
@@ -253,8 +213,7 @@ static size_t wr_cb(char *d, size_t sz, size_t nm, void *u) {
     if (s->kind == K_UNKNOWN) {
         decide_kind(s, (const u8 *)d, len);
         if (s->kind == K_AUDIO) {
-            s->audio_left = (size_t)s->metaint;
-            s->mstate = 0;
+            icy_start(&s->icy, s->metaint);
             /* published before the first ring_write, so the decoder sees it with the data */
             LightLock_Lock(&lock);
             if (s->gen == g_gen) g_codec = s->codec;
@@ -262,7 +221,7 @@ static size_t wr_cb(char *d, size_t sz, size_t nm, void *u) {
         }
     }
     if (s->kind == K_PLAYLIST) {
-        if (s->pl_len + len > 64 * 1024) return len; /* enough playlist read */
+        if (s->pl_len + len > 64 * 1024) return 0;   /* no playlist is this long: stop, read what came */
         char *np = realloc(s->pl, s->pl_len + len + 1);
         if (!np) return 0;
         s->pl = np;
@@ -272,7 +231,7 @@ static size_t wr_cb(char *d, size_t sz, size_t nm, void *u) {
         return len;
     }
     if (s->kind == K_UNSUPPORTED) return 0;
-    if (!icy_process(s, (const u8 *)d, len)) return 0;
+    if (!icy_split(&s->icy, (const u8 *)d, len, push_audio, set_title_from_meta, s)) return 0;
     return len;
 }
 
@@ -280,37 +239,6 @@ static int prog_cb(void *u, curl_off_t a, curl_off_t b, curl_off_t c, curl_off_t
     (void)a; (void)b; (void)c; (void)d;
     Session *s = (Session *)u;
     return s->gen != g_gen;
-}
-
-/* returns 1 found, 2 HLS, 0 nothing */
-static int parse_playlist(const char *pl, char *out, size_t outn) {
-    if (!pl) return 0;
-    if (strstr(pl, "#EXT-X-")) return 2;
-    const char *p = pl;
-    while (*p) {
-        const char *e = p;
-        while (*e && *e != '\n' && *e != '\r') e++;
-        char line[600];
-        size_t n = (size_t)(e - p);
-        if (n >= sizeof line) n = sizeof line - 1;
-        memcpy(line, p, n);
-        line[n] = 0;
-        char *v = line;
-        while (*v == ' ' || *v == '\t') v++;
-        if (!strncasecmp(v, "file", 4)) {
-            char *eq = strchr(v, '=');
-            if (eq) v = eq + 1;
-        }
-        if (!strncasecmp(v, "http://", 7) || !strncasecmp(v, "https://", 8)) {
-            size_t L = strlen(v);
-            while (L && (v[L - 1] == ' ' || v[L - 1] == '\t')) v[--L] = 0;
-            snprintf(out, outn, "%s", v);
-            return 1;
-        }
-        p = e;
-        while (*p == '\n' || *p == '\r') p++;
-    }
-    return 0;
 }
 
 static void net_main(void *arg) {
@@ -325,8 +253,6 @@ static void net_main(void *arg) {
         s->kind = K_UNKNOWN;
         s->codec = CODEC_MP3;
         s->metaint = 0;
-        s->mstate = 0;
-        s->audio_left = 0;
         s->ctype[0] = 0;
         s->pl_len = 0;
 

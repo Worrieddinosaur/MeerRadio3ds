@@ -800,6 +800,7 @@ static void draw_scan_overlay(void) {
         snprintf(l, sizeof l, "FOUND %d", scan_found());
         ui_text(bx, 152, l, 1, C_YELLOW);
     }
+    ui_text_center(160, 152, "B: CANCEL", 1, C_LGRAY);
 }
 
 static float pk_max(void) {
@@ -1132,6 +1133,10 @@ int main(void) {
             if (kr & KEY_L) change_volume(-0.05f);
             if (select_tap) { screens_off = true; set_screens(false); }
             handle_touch(kd, kh, ku);
+        } else {                          /* scanning: B cancels it, the volume still works */
+            if (kd & KEY_B) scan_cancel();
+            if (kr & KEY_R) change_volume(0.05f);
+            if (kr & KEY_L) change_volume(-0.05f);
         }
 
         /* list scrolling physics */

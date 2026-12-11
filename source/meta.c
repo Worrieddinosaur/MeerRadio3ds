@@ -1,5 +1,5 @@
 /*
- * Meer Radio - song title from ICY metadata
+ * Meer Radio - ICY metadata (song titles) and playlists
  *
  * Most stations send StreamTitle='Artist - Song'. Some put an XML document there
  * instead (Bauer Media's Radio Comercial, SAM/WideOrbit/Zetta style exports...).
@@ -38,7 +38,7 @@ static int classify(Span name) {
 
 static bool is_name(Span s, const char *w) { return s.n == strlen(w) && !strncasecmp(s.s, w, s.n); }
 
-static void put_utf8(char *out, size_t *o, size_t n, unsigned cp) {
+void put_utf8(char *out, size_t *o, size_t n, unsigned cp) {
     char b[4];
     size_t k;
     if (cp < 0x80) { b[0] = (char)cp; k = 1; }
@@ -171,4 +171,81 @@ bool icy_title(const char *meta, char *out, size_t n) {
     memcpy(out, p, k);
     out[k] = 0;
     return true;
+}
+
+void icy_start(IcySplit *c, int metaint) {
+    c->metaint = metaint > 0 ? metaint : 0;
+    c->state = 0;
+    c->audio_left = (size_t)c->metaint;
+}
+
+bool icy_split(IcySplit *c, const unsigned char *d, size_t n,
+               bool (*audio)(void *u, const unsigned char *p, size_t n),
+               void (*meta)(void *u, const char *block), void *u) {
+    if (!c->metaint) return audio(u, d, n);
+    size_t i = 0;
+    while (i < n) {
+        if (c->state == 0) {
+            size_t k = n - i;
+            if (k > c->audio_left) k = c->audio_left;
+            if (k && !audio(u, d + i, k)) return false;
+            i += k;
+            c->audio_left -= k;
+            if (c->audio_left == 0) c->state = 1;
+        } else if (c->state == 1) {
+            size_t len = (size_t)d[i++] * 16;
+            if (len == 0) {
+                c->audio_left = (size_t)c->metaint;
+                c->state = 0;
+            } else {
+                c->meta_left = len;
+                c->meta_pos = 0;
+                c->state = 2;
+            }
+        } else {
+            size_t k = n - i;
+            if (k > c->meta_left) k = c->meta_left;
+            memcpy(c->meta + c->meta_pos, d + i, k);   /* fits: 255 x 16 < sizeof meta */
+            c->meta_pos += k;
+            c->meta_left -= k;
+            i += k;
+            if (c->meta_left == 0) {
+                c->meta[c->meta_pos] = 0;
+                meta(u, c->meta);
+                c->audio_left = (size_t)c->metaint;
+                c->state = 0;
+            }
+        }
+    }
+    return true;
+}
+
+int parse_playlist(const char *pl, char *out, size_t outn) {
+    if (!pl) return 0;
+    if (strstr(pl, "#EXT-X-")) return 2;
+    const char *p = pl;
+    while (*p) {
+        const char *e = p;
+        while (*e && *e != '\n' && *e != '\r') e++;
+        char line[600];
+        size_t n = (size_t)(e - p);
+        if (n >= sizeof line) n = sizeof line - 1;
+        memcpy(line, p, n);
+        line[n] = 0;
+        char *v = line;
+        while (*v == ' ' || *v == '\t') v++;
+        if (!strncasecmp(v, "file", 4)) {          /* .pls: File1=http://... */
+            char *eq = strchr(v, '=');
+            if (eq) v = eq + 1;
+        }
+        if (!strncasecmp(v, "http://", 7) || !strncasecmp(v, "https://", 8)) {
+            size_t L = strlen(v);
+            while (L && (v[L - 1] == ' ' || v[L - 1] == '\t')) v[--L] = 0;
+            snprintf(out, outn, "%s", v);
+            return 1;
+        }
+        p = e;
+        while (*p == '\n' || *p == '\r') p++;
+    }
+    return 0;
 }

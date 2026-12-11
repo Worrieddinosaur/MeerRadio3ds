@@ -3,7 +3,7 @@
  * frequencies in names, dead servers, a scan that finishes after the country was changed, the saved
  * scan of each country and favourites kept across countries (runs in a temp dir holding a fake sdmc:/3ds/MeerRadio).
  *
- *   gcc -D_GNU_SOURCE -Itest/stub -Isource test/scan_test.c source/stations.c -lm -o scan_test && ./scan_test
+ *   gcc -D_GNU_SOURCE -Itest/stub -Isource test/scan_test.c source/stations.c source/meta.c -lm -o scan_test && ./scan_test
  */
 #include <assert.h>
 #include <stdio.h>
@@ -99,6 +99,14 @@ int main(void) {
     int f = station_find_url(fav_url);
     assert(f >= 0 && g_st[f].fav && g_st[f].scanned);
 
+    /* the tuned station stays known when its country's list is swapped out, but out of the lists */
+    snprintf(g_set.last, sizeof g_set.last, "%s", g_st[8].url);
+    assert(!load("PT") && g_nst == 2);
+    int tuned = station_find_url(g_set.last);
+    assert(tuned >= 0 && !g_st[tuned].fav && !station_shows(tuned));
+    assert(load("BR") && g_nst == 300);
+    g_set.last[0] = 0;
+
     /* country changed while the scan ran: not shown, but saved for the country it was for */
     last_pct = 0;
     snprintf(g_set.country, sizeof g_set.country, "PT");
@@ -141,6 +149,14 @@ int main(void) {
     fread(saved, 1, sizeof saved - 1, sf);
     fclose(sf);
     assert(strstr(saved, "fav=FM|98.1|") && strstr(saved, "|BR\n"));
+    assert(access("sdmc:/3ds/MeerRadio/settings.txt.tmp", F_OK) != 0);   /* swapped in, nothing left aside */
+
+    /* power cut between removing the old file and renaming the new one: the new one is read */
+    assert(!rename("sdmc:/3ds/MeerRadio/settings.txt", "sdmc:/3ds/MeerRadio/settings.txt.tmp"));
+    stations_init();
+    assert(load("BR"));
+    f = station_find_url(fav_url);
+    assert(f >= 0 && g_st[f].fav);
 
     char rm[64];
     snprintf(rm, sizeof rm, "rm -rf %s", dir);
