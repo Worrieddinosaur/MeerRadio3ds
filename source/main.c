@@ -30,6 +30,7 @@
 #include "player.h"
 #include "stations.h"
 #include "ui.h"
+#include "update.h"
 
 #define SOC_BUFSIZE 0x100000
 
@@ -773,18 +774,14 @@ static void draw_toolbar(void) {
     }
 }
 
-static void draw_scan_overlay(void) {
+static void draw_box(void) {
     ui_rect(0, 0, 320, 240, RGBA(10, 12, 20, 200));
     ui_bevel(40, 66, 240, 108, C_NAVY, C_BLUE, C_BLACK);
     ui_frame(44, 70, 232, 100, 1, C_SKY);
-    ui_icon(IC_SCAN, 60, 86, 2, C_YELLOW, false);
-    ui_text(92, 88, "SCANNING", 2, C_WHITE);
-    char l[48];
-    snprintf(l, sizeof l, "%s", country_name(g_set.country));
-    ui_text(92, 106, l, 1, C_LGRAY);
-    ui_text_clip(52, 118, scan_msg(), 1, C_SKY, 52, 270);
-    /* progress bar, with a light sweeping across the filled part so a slow server doesn't look frozen */
-    int pct = scan_progress();
+}
+
+/* progress bar, with a light sweeping across the filled part so a slow server doesn't look frozen */
+static void draw_bar(int pct) {
     float bx = 52, by = 132, bw = 216, bh = 12, fw = (bw - 4) * pct / 100.0f;
     ui_rect(bx, by, bw, bh, C_BLACK);
     ui_frame(bx, by, bw, bh, 1, C_SKY);
@@ -794,11 +791,23 @@ static void draw_scan_overlay(void) {
         float x = sx + i * 2;
         if (x >= bx + 2 && x + 2 <= bx + 2 + fw) ui_rect(x, by + 2, 2, bh - 4, ui_mix(C_YELLOW, C_WHITE, 1 - fabsf(i - 5.5f) / 6));
     }
+    char l[8];
     snprintf(l, sizeof l, "%d%%", pct);
     ui_text(bx + bw - ui_text_w(l, 1), 152, l, 1, C_WHITE);
+}
+
+static void draw_scan_overlay(void) {
+    draw_box();
+    ui_icon(IC_SCAN, 60, 86, 2, C_YELLOW, false);
+    ui_text(92, 88, "SCANNING", 2, C_WHITE);
+    char l[48];
+    snprintf(l, sizeof l, "%s", country_name(g_set.country));
+    ui_text(92, 106, l, 1, C_LGRAY);
+    ui_text_clip(52, 118, scan_msg(), 1, C_SKY, 52, 270);
+    draw_bar(scan_progress());
     if (scan_found()) {
         snprintf(l, sizeof l, "FOUND %d", scan_found());
-        ui_text(bx, 152, l, 1, C_YELLOW);
+        ui_text(52, 152, l, 1, C_YELLOW);
     }
     ui_text_center(160, 152, "B: CANCEL", 1, C_LGRAY);
 }
@@ -895,6 +904,31 @@ static void picker_input(u32 kd, u32 kh, u32 ku, u32 kr) {
     }
 }
 
+static bool upd_later = false;   /* B on the update window: not until the next start */
+
+static bool update_shown(void) {
+    UpdState st = update_state();
+    return !upd_later && !picker_open && scan_state() != SCAN_RUNNING &&
+           (st == UPD_AVAILABLE || st == UPD_INSTALLING || st == UPD_DONE);
+}
+
+static void draw_update_overlay(void) {
+    UpdState st = update_state();
+    draw_box();
+    ui_text_center(160, 84, st == UPD_DONE ? "UPDATED" : "NEW VERSION", 2, C_WHITE);
+    ui_text_center(160, 104, update_tag(), 1, C_LGRAY);
+    if (st == UPD_AVAILABLE) {
+        ui_text_center(160, 120, "Install it now?", 1, C_SKY);
+        ui_text_center(160, 152, "A: INSTALL    B: LATER", 1, C_YELLOW);
+    } else if (st == UPD_INSTALLING) {
+        ui_text(52, 118, "Downloading and installing", 1, C_SKY);
+        draw_bar(update_progress());
+    } else {
+        ui_text_center(160, 120, "Close and reopen Meer Radio.", 1, C_SKY);
+        ui_text_center(160, 152, "START: CLOSE    B: LATER", 1, C_YELLOW);
+    }
+}
+
 static void draw_bottom(void) {
     if (picker_open) { draw_picker(); return; }
     ui_rect(0, 0, 320, 240, C_BLACK);
@@ -902,6 +936,7 @@ static void draw_bottom(void) {
     draw_header();
     draw_toolbar();
     if (scan_state() == SCAN_RUNNING) draw_scan_overlay();
+    else if (update_shown()) draw_update_overlay();
 }
 
 /* ============================================================== INPUT === */
@@ -974,7 +1009,7 @@ static void handle_touch(u32 kd, u32 kh, u32 ku) {
 
 /* =============================================================== MAIN === */
 
-int main(void) {
+int main(int argc, char **argv) {
     osSetSpeedupEnable(true);
     gfxInitDefault();
     gfxSet3D(true);       /* the top screen gets a right-eye image while the 3D slider is up */
@@ -994,7 +1029,7 @@ int main(void) {
     ui_init();
     stations_init();
     log_reset();
-    logf_("start (net %d, ac %d, build " __DATE__ " " __TIME__ ")", net_ok ? 1 : 0, ac_ok ? 1 : 0);
+    logf_("start (net %d, ac %d, build %d, " __DATE__ " " __TIME__ ")", net_ok ? 1 : 0, ac_ok ? 1 : 0, APP_BUILD);
     poll_wifi(1);
     if (g_first_run) {
         const char *sys = country_from_system();
@@ -1035,7 +1070,7 @@ int main(void) {
             if (kd) { screens_off = false; if (!lid_off) set_screens(true); }
             kd = kr = 0;
         }
-        if (kd & KEY_START) break;
+        if ((kd & KEY_START) && update_state() != UPD_INSTALLING) break;   /* a half-written CIA is cancelled, but wait */
 
         /* scan completion */
         ScanState ss = scan_state();
@@ -1072,6 +1107,16 @@ int main(void) {
             tune_to(cur);
         }
         if (wifi_up && scan_waiting) start_scan();
+        if (wifi_up && update_state() == UPD_IDLE) update_check(!envIsHomebrew(), argc > 0 ? argv[0] : NULL);
+        static UpdState last_us = UPD_IDLE;
+        UpdState us = update_state();
+        if (us != last_us) {
+            last_us = us;
+            if (us == UPD_LATEST || us == UPD_FAILED) logf_("update: %s", update_msg());
+            if (us == UPD_AVAILABLE) logf_("update: %s is out (this is build %d)", update_tag(), APP_BUILD);
+            if (us == UPD_DONE) logf_("update: %s installed", update_tag());
+            if (us == UPD_FAILED) show_toast("UPDATE FAILED: %s", update_msg());
+        }
 
         player_tick();
         if (resume_wanted) {
@@ -1109,7 +1154,12 @@ int main(void) {
             last_ps = ps_now;
         }
 
-        if (picker_open && scan_state() != SCAN_RUNNING) {
+        if (update_shown()) {
+            if ((kd & KEY_A) && update_state() == UPD_AVAILABLE) update_install();
+            if ((kd & KEY_B) && update_state() != UPD_INSTALLING) upd_later = true;
+            if (kr & KEY_R) change_volume(0.05f);
+            if (kr & KEY_L) change_volume(-0.05f);
+        } else if (picker_open && scan_state() != SCAN_RUNNING) {
             picker_input(kd, kh, ku, kr);
             if (select_tap) { screens_off = true; set_screens(false); }
         } else if (scan_state() != SCAN_RUNNING) {
@@ -1210,8 +1260,9 @@ int main(void) {
     settings_save();
     /* the scan and stream threads must be out of libcurl before socExit (see player_exit) */
     scan_cancel();
-    for (int i = 0; i < 300 && scan_state() == SCAN_RUNNING; i++) svcSleepThread(10 * 1000000LL);
-    if (!player_exit() || scan_state() == SCAN_RUNNING) logf_("exit: a network thread was still running");
+    update_cancel();
+    for (int i = 0; i < 300 && (scan_state() == SCAN_RUNNING || update_busy()); i++) svcSleepThread(10 * 1000000LL);
+    if (!player_exit() || scan_state() == SCAN_RUNNING || update_busy()) logf_("exit: a network thread was still running");
     set_screens(true);
     aptSetSleepAllowed(true);
     if (ac_ok) acExit();

@@ -1,5 +1,8 @@
 name: Build Meer Radio
 
+# Every push to main publishes a new release, which the app offers as an update.
+# Its build number is this workflow's run number (tag v1.0.<number>); renaming this
+# file restarts the count, and the app then sees every release as older than itself.
 on:
   push:
     branches: [main]
@@ -12,15 +15,17 @@ jobs:
   build:
     runs-on: ubuntu-latest
     container: devkitpro/devkitarm:latest
+    env:
+      BUILD: ${{ github.run_number }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Install 3DS libraries (curl, mbedtls, zlib, mpg123)
         run: dkp-pacman -S --noconfirm --needed 3ds-curl 3ds-mbedtls 3ds-zlib 3ds-mpg123 || echo "package server unavailable, using libraries already in the image"
 
-      - name: Install makerom and bannertool
+      - name: Install makerom, bannertool and openssl
         run: |
-          apt-get update && apt-get install -y --no-install-recommends wget unzip ca-certificates
+          apt-get update && apt-get install -y --no-install-recommends wget unzip ca-certificates openssl
           mkdir -p /tmp/tools && cd /tmp/tools
           wget -q https://github.com/3DSGuy/Project_CTR/releases/download/makerom-v0.18.4/makerom-v0.18.4-ubuntu_x86_64.zip -O makerom.zip
           unzip -o -q makerom.zip -d makerom
@@ -30,7 +35,21 @@ jobs:
           install -m755 "$(find bannertool -type f -path '*linux-x86_64*' -name bannertool | head -n1)" /usr/local/bin/bannertool
 
       - name: Build .3dsx and .cia
-        run: make cia
+        run: make cia APP_BUILD=$BUILD
+
+      # update.txt names this build and the SHA-256 of each file. update.sig signs it with the
+      # UPDATE_KEY secret (an EC P-256 private key in PEM); the app installs nothing else.
+      - name: Sign the update
+        env:
+          UPDATE_KEY: ${{ secrets.UPDATE_KEY }}
+        run: |
+          test -n "$UPDATE_KEY" || { echo "::error::the UPDATE_KEY secret is missing, so this build can't be signed"; exit 1; }
+          printf 'build=%s\ntag=v1.0.%s\ncia=%s\n3dsx=%s\n' "$BUILD" "$BUILD" \
+            "$(sha256sum MeerRadio.cia | cut -d' ' -f1)" "$(sha256sum MeerRadio.3dsx | cut -d' ' -f1)" > update.txt
+          (umask 077 && printf '%s\n' "$UPDATE_KEY" > /tmp/update_key.pem)
+          openssl dgst -sha256 -sign /tmp/update_key.pem -out update.sig update.txt
+          rm -f /tmp/update_key.pem
+          cat update.txt
 
       - name: Upload build
         uses: actions/upload-artifact@v4
@@ -39,19 +58,22 @@ jobs:
           path: |
             MeerRadio.cia
             MeerRadio.3dsx
+            update.txt
+            update.sig
 
-      # Keeps https://github.com/meerok/MeerRadio3ds/releases/latest/download/MeerRadio.cia
-      # (the link in the QR code) pointing at the newest build.
+      # The app reads releases/latest/download/update.txt, so this one must become "latest".
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.0
-          name: Meer Radio v1.0.0
+          tag_name: v1.0.${{ github.run_number }}
+          name: Meer Radio v1.0.${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
           make_latest: true
-          overwrite_files: true
           body: |
             AM/FM internet radio for the Nintendo 3DS.
-            Install `MeerRadio.cia` with FBI, or scan the QR code in the README with FBI > Remote Install > Scan QR Code.
+            Install `MeerRadio.cia` with FBI, or put `MeerRadio.3dsx` in `sdmc:/3ds/`. Installed copies update themselves.
           files: |
             MeerRadio.cia
             MeerRadio.3dsx
+            update.txt
+            update.sig

@@ -26,12 +26,14 @@ ICON            :=  assets/icon.png
 VERSION_MAJOR   :=  1
 VERSION_MINOR   :=  0
 VERSION_MICRO   :=  0
+# release number the updater compares (the GitHub Action passes its run number); 0 = local build
+APP_BUILD       ?=  0
 
 #---------------------------------------------------------------------------------
 ARCH    :=  -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
 
 CFLAGS  :=  -g -Wall -O2 -mword-relocations -ffunction-sections $(ARCH)
-CFLAGS  +=  $(INCLUDE) -D__3DS__ -DUSE_DEFAULT_STDLIB
+CFLAGS  +=  $(INCLUDE) -D__3DS__ -DUSE_DEFAULT_STDLIB -DAPP_BUILD=$(APP_BUILD)
 CXXFLAGS:=  $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++11
 ASFLAGS :=  -g $(ARCH)
 LDFLAGS  =  -specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
