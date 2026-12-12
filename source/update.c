@@ -24,7 +24,8 @@
 #define RELEASES "https://github.com/Worrieddinosaur/MeerRadio3ds/releases"
 
 static volatile UpdState u_state = UPD_IDLE;
-static volatile int u_pct;
+static volatile unsigned u_got, u_size, u_bps;   /* the install's download: bytes so far, file size, speed */
+static u64 u_t0;                                  /* when its first bytes came */
 static volatile bool u_cancel;
 static char u_msg[64];
 static Manifest u_man;
@@ -39,7 +40,13 @@ static void set(UpdState st, const char *msg) {
 
 static int xfer_cb(void *u, curl_off_t dltotal, curl_off_t dlnow, curl_off_t ut, curl_off_t un) {
     (void)ut; (void)un;
-    if (u && dltotal > 0) u_pct = (int)(dlnow * 100 / dltotal);
+    if (u && dltotal > 0) {   /* dltotal stays 0 on the redirect */
+        u64 t = osGetTime();
+        if (!u_size) u_t0 = t;
+        else if (t > u_t0) u_bps = (unsigned)(dlnow * 1000 / (curl_off_t)(t - u_t0));
+        u_got = (unsigned)dlnow;
+        u_size = (unsigned)dltotal;
+    }
     return u_cancel;
 }
 
@@ -120,12 +127,33 @@ static void check_main(void *arg) {
 
 /* ---------------------------------------------------------- install --- */
 
+/* AM refused curl's odd-sized pieces, so the CIA goes in whole blocks, as FBI does */
+#define BLOCK (128 * 1024)
+
 typedef struct {
     Handle cia;
     FILE *f;
-    u64 off;
+    u64 off;        /* CIA bytes AM has taken */
+    u8 *buf;
+    u32 n;          /* bytes waiting in buf */
+    char err[64];   /* why AM refused a write */
     mbedtls_md_context_t md;
 } Sink;
+
+static bool cia_flush(Sink *s) {
+    for (u32 done = 0; done < s->n; ) {
+        u32 w = 0;
+        Result r = FSFILE_Write(s->cia, &w, s->off + done, s->buf + done, s->n - done, 0);
+        if (R_FAILED(r) || !w) {
+            snprintf(s->err, sizeof s->err, "AM write %08lX at %llu (%lu of %lu)", r, s->off + done, w, s->n - done);
+            return false;
+        }
+        done += w;
+    }
+    s->off += s->n;
+    s->n = 0;
+    return true;
+}
 
 static size_t sink_cb(char *p, size_t sz, size_t nm, void *u) {
     Sink *s = (Sink *)u;
@@ -134,12 +162,22 @@ static size_t sink_cb(char *p, size_t sz, size_t nm, void *u) {
     if (s->f) {
         if (fwrite(p, 1, L, s->f) != L) return 0;
     } else {
-        u32 w = 0;
-        if (R_FAILED(FSFILE_Write(s->cia, &w, s->off, p, (u32)L, 0)) || w != L) return 0;
+        for (size_t i = 0; i < L; ) {
+            u32 k = BLOCK - s->n < L - i ? BLOCK - s->n : L - i;
+            memcpy(s->buf + s->n, p + i, k);
+            s->n += k;
+            i += k;
+            if (s->n == BLOCK && !cia_flush(s)) return 0;
+        }
     }
-    s->off += L;
     mbedtls_md_update(&s->md, (const unsigned char *)p, L);
     return L;
+}
+
+static void fail(const char *what, Result r) {
+    char s[64];
+    snprintf(s, sizeof s, "%s (%08lX)", what, r);
+    set(UPD_FAILED, s);
 }
 
 static void install_main(void *arg) {
@@ -147,10 +185,12 @@ static void install_main(void *arg) {
     char url[192], tmp[sizeof u_path + 4], got[65];
     unsigned char h[32];
     Sink s = { 0 };
+    Result r;
     snprintf(url, sizeof url, RELEASES "/download/%s/MeerRadio.%s", u_man.tag, u_cia ? "cia" : "3dsx");
     if (u_cia) {
-        if (R_FAILED(amInit())) { set(UPD_FAILED, "the installer service is closed to the app"); return; }
-        if (R_FAILED(AM_StartCiaInstall(MEDIATYPE_SD, &s.cia))) { amExit(); set(UPD_FAILED, "couldn't start the install"); return; }
+        if (!(s.buf = malloc(BLOCK))) { set(UPD_FAILED, "out of memory"); return; }
+        if (R_FAILED(r = amInit())) { free(s.buf); fail("the installer service is closed to the app", r); return; }
+        if (R_FAILED(r = AM_StartCiaInstall(MEDIATYPE_SD, &s.cia))) { amExit(); free(s.buf); fail("couldn't start the install", r); return; }
     } else {
         snprintf(tmp, sizeof tmp, "%s.new", u_path);
         if (!(s.f = fopen(tmp, "wb"))) { set(UPD_FAILED, "couldn't write to the SD card"); return; }
@@ -166,18 +206,23 @@ static void install_main(void *arg) {
         rc = curl_easy_perform(c);
         curl_easy_cleanup(c);
     }
+    if (rc == CURLE_OK && s.n && !cia_flush(&s)) rc = CURLE_WRITE_ERROR;   /* the last, partial block */
     ok = rc == CURLE_OK && mbedtls_md_finish(&s.md, h) == 0;
     mbedtls_md_free(&s.md);
     if (ok) {
         sha256_hex(h, got);
         ok = !strcasecmp(got, u_cia ? u_man.cia : u_man.tdsx);
     }
-    const char *why = rc != CURLE_OK ? (u_cancel ? "cancelled" : curl_easy_strerror(rc))
+    const char *why = rc != CURLE_OK ? (u_cancel ? "cancelled" : s.err[0] ? s.err : curl_easy_strerror(rc))
                     : ok ? "" : "the download doesn't match update.txt";
     if (u_cia) {
-        if (ok && R_FAILED(AM_FinishCiaInstall(s.cia))) { ok = false; why = "the system refused the CIA"; }
-        else if (!ok) AM_CancelCIAInstall(s.cia);
+        if (ok && R_FAILED(r = AM_FinishCiaInstall(s.cia))) {
+            ok = false;
+            snprintf(s.err, sizeof s.err, "the system refused the CIA (%08lX)", r);
+            why = s.err;
+        } else if (!ok) AM_CancelCIAInstall(s.cia);
         amExit();
+        free(s.buf);
     } else {
         if (fclose(s.f) != 0 && ok) { ok = false; why = "couldn't write to the SD card"; }
         /* the SD card's rename won't replace a file */
@@ -207,7 +252,7 @@ void update_check(bool cia, const char *path) {
 
 void update_install(void) {
     if (u_state != UPD_AVAILABLE) return;
-    u_pct = 0;
+    u_got = u_size = u_bps = 0;
     u_state = UPD_INSTALLING;
     if (!start(install_main)) set(UPD_FAILED, "couldn't start the download");
 }
@@ -215,6 +260,6 @@ void update_install(void) {
 void update_cancel(void) { u_cancel = true; }
 UpdState update_state(void) { return u_state; }
 bool update_busy(void) { return u_state == UPD_CHECKING || u_state == UPD_INSTALLING; }
-int update_progress(void) { return u_pct; }
+void update_bytes(unsigned *got, unsigned *size, unsigned *bps) { *got = u_got; *size = u_size; *bps = u_bps; }
 const char *update_tag(void) { return u_man.tag; }
 const char *update_msg(void) { return u_msg; }

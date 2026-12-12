@@ -921,8 +921,17 @@ static void draw_update_overlay(void) {
         ui_text_center(160, 120, "Install it now?", 1, C_SKY);
         ui_text_center(160, 152, "A: INSTALL    B: LATER", 1, C_YELLOW);
     } else if (st == UPD_INSTALLING) {
-        ui_text(52, 118, "Downloading and installing", 1, C_SKY);
-        draw_bar(update_progress());
+        unsigned got, size, bps;
+        update_bytes(&got, &size, &bps);
+        char l[40];
+        ui_text(52, 118, !size ? "Connecting" : got < size ? "Downloading" : "Installing", 1, C_SKY);
+        if (size) {
+            snprintf(l, sizeof l, "%u KB/s", bps / 1024);
+            ui_text(268 - ui_text_w(l, 1), 118, l, 1, C_LGRAY);
+            snprintf(l, sizeof l, "%.2f / %.2f MB", got / 1048576.0f, size / 1048576.0f);
+            ui_text(52, 152, l, 1, C_LGRAY);
+        }
+        draw_bar(size ? (int)((unsigned long long)got * 100 / size) : 0);
     } else {
         ui_text_center(160, 120, "Close and reopen Meer Radio.", 1, C_SKY);
         ui_text_center(160, 152, "START: CLOSE    B: LATER", 1, C_YELLOW);

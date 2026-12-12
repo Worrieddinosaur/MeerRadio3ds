@@ -19,6 +19,7 @@ void update_install(void);      /* UPD_AVAILABLE only */
 void update_cancel(void);       /* at exit: stops the check or the install at the next chunk */
 UpdState update_state(void);
 bool update_busy(void);         /* a thread is in libcurl: checking or installing */
-int update_progress(void);      /* percent, while installing */
+/* while installing: bytes downloaded, the file's size (0 until it starts) and bytes per second */
+void update_bytes(unsigned *got, unsigned *size, unsigned *bps);
 const char *update_tag(void);
 const char *update_msg(void);
