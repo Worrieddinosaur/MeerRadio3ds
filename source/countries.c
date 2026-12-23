@@ -16,14 +16,15 @@ const Country COUNTRY_LIST[] = {
     {"JM", "Jamaica"},        {"JP", "Japan"},          {"KE", "Kenya"},          {"LV", "Latvia"},
     {"LT", "Lithuania"},      {"LU", "Luxembourg"},     {"MY", "Malaysia"},       {"MT", "Malta"},
     {"MX", "Mexico"},         {"MA", "Morocco"},        {"NL", "Netherlands"},    {"NZ", "New Zealand"},
-    {"NI", "Nicaragua"},      {"NG", "Nigeria"},        {"NO", "Norway"},         {"PK", "Pakistan"},
-    {"PA", "Panama"},         {"PY", "Paraguay"},       {"PE", "Peru"},           {"PH", "Philippines"},
-    {"PL", "Poland"},         {"PT", "Portugal"},       {"PR", "Puerto Rico"},    {"RO", "Romania"},
-    {"RU", "Russia"},         {"RS", "Serbia"},         {"SG", "Singapore"},      {"SK", "Slovakia"},
-    {"SI", "Slovenia"},       {"ZA", "South Africa"},   {"KR", "South Korea"},    {"ES", "Spain"},
-    {"SE", "Sweden"},         {"CH", "Switzerland"},    {"TW", "Taiwan"},         {"TH", "Thailand"},
-    {"TR", "Turkey"},         {"UA", "Ukraine"},        {"AE", "UAE"},            {"GB", "United Kingdom"},
-    {"US", "United States"},  {"UY", "Uruguay"},        {"VE", "Venezuela"},      {"VN", "Vietnam"},
+    {"NI", "Nicaragua"},      {"NG", "Nigeria"},        {"KP", "North Korea"},    {"NO", "Norway"},
+    {"PK", "Pakistan"},       {"PA", "Panama"},         {"PY", "Paraguay"},       {"PE", "Peru"},
+    {"PH", "Philippines"},    {"PL", "Poland"},         {"PT", "Portugal"},       {"PR", "Puerto Rico"},
+    {"RO", "Romania"},        {"RU", "Russia"},         {"RS", "Serbia"},         {"SG", "Singapore"},
+    {"SK", "Slovakia"},       {"SI", "Slovenia"},       {"ZA", "South Africa"},   {"KR", "South Korea"},
+    {"ES", "Spain"},          {"SE", "Sweden"},         {"CH", "Switzerland"},    {"TW", "Taiwan"},
+    {"TH", "Thailand"},       {"TR", "Turkey"},         {"UA", "Ukraine"},        {"AE", "UAE"},
+    {"GB", "United Kingdom"}, {"US", "United States"},  {"UY", "Uruguay"},        {"VE", "Venezuela"},
+    {"VN", "Vietnam"},
 };
 const int COUNTRY_COUNT = (int)(sizeof(COUNTRY_LIST) / sizeof(COUNTRY_LIST[0]));
 

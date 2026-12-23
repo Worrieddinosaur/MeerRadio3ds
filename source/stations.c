@@ -63,6 +63,7 @@ static const char *DEFAULT_STATIONS[] = {
     "FM|106.7|WJFK The Fan|https://live.amperwave.net/direct/audacy-wjfkfmmp3-imc|US",
     "FM|107.5|BB Radio|https://streambbr.ir-media-tec.com/live/mp3-128/dmhubweb/play.mp3|DE",
     "FM|104.8|Ostseewelle|https://ostseewelle.stream30.radiohost.de/ostseewelle-nord_mp3-192|DE",
+    "FM|105.2|Pyongyang FM|https://listen7.myradio24.com/69366|KP",
 };
 #define N_DEFAULTS (int)(sizeof(DEFAULT_STATIONS) / sizeof(DEFAULT_STATIONS[0]))
 
