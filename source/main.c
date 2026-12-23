@@ -32,6 +32,10 @@
 #include "ui.h"
 #include "update.h"
 
+#ifndef APP_BUILD
+#define APP_BUILD 0
+#endif
+
 #define SOC_BUFSIZE 0x100000
 
 #define LIST_Y0 26
@@ -76,7 +80,7 @@ static bool  screens_off = false, lid_off = false;
 static bool  sleep_allowed = true;
 
 /* touch */
-enum { T_NONE, T_TAB0, T_TAB1, T_TAB2, T_SEARCH, T_COUNTRY, T_LIST, T_BTN0, T_BTN1, T_BTN2, T_BTN3, T_BTN4 };
+enum { T_NONE, T_TAB0, T_TAB1, T_TAB2, T_SEARCH, T_UPDATE, T_COUNTRY, T_LIST, T_BTN0, T_BTN1, T_BTN2, T_BTN3, T_BTN4 };
 static int   t_target = T_NONE;
 static bool  t_drag = false;
 static u64   t_drag_end = 0;      /* when the last list drag let go */
@@ -379,6 +383,9 @@ static float lcd_number_w(const char *s, int sc) {
 static void draw_statusbar(void) {
     ui_text_shadow(12, 8, "MEER", 1, C_YELLOW, C_BLACK);
     ui_text_shadow(40, 8, "RADIO", 1, C_WHITE, C_BLACK);
+    char ver[16];
+    snprintf(ver, sizeof ver, "v1.0.%d", APP_BUILD);
+    ui_text_shadow(76, 8, ver, 1, C_LGRAY, C_BLACK);
 
     /* volume */
     ui_icon(IC_SPEAKER, 216, 6, 1, C_LGRAY, false);
@@ -723,12 +730,21 @@ static void draw_header(void) {
     /* search box: what is being searched (or SEARCH) over the station count */
     bool spr = t_target == T_SEARCH;
     float sx = 160, sy = 3 + (spr ? 1 : 0);
-    if (query[0]) ui_bevel(sx, sy, 98, 19, C_YELLOW, C_WHITE, C_ORANGE);
-    else ui_bevel(sx, sy, 98, 19, C_DGRAY, C_GRAY, C_BLACK);
-    ui_text_clip(sx + 4, sy + 2, query[0] ? query : "SEARCH", 1, query[0] ? C_BLACK : C_WHITE, sx + 3, sx + 95);
+    if (query[0]) ui_bevel(sx, sy, 75, 19, C_YELLOW, C_WHITE, C_ORANGE);
+    else ui_bevel(sx, sy, 75, 19, C_DGRAY, C_GRAY, C_BLACK);
+    ui_text_clip(sx + 4, sy + 2, query[0] ? query : "SEARCH", 1, query[0] ? C_BLACK : C_WHITE, sx + 3, sx + 72);
     char cnt[16];
     snprintf(cnt, sizeof cnt, "%d ST", nview);
     ui_text(sx + 4, sy + 10, cnt, 1, query[0] ? C_NAVY : C_LGRAY);
+
+    /* manual update check button */
+    UpdState us = update_state();
+    bool upr = t_target == T_UPDATE;
+    float uy = 3 + (upr ? 1 : 0);
+    bool uready = us == UPD_AVAILABLE || us == UPD_DONE;
+    ui_bevel(239, uy, 19, 19, uready ? C_GREEN : C_DGRAY, uready ? C_LGREEN : C_GRAY, C_BLACK);
+    u32 uic = uready ? C_BLACK : (us == UPD_CHECKING && ((int)(tsec * 4) & 1)) ? C_YELLOW : C_WHITE;
+    ui_icon(IC_UPDATE, 243, uy + 4, 1, uic, false);
 
     bool pr = t_target == T_COUNTRY;
     ui_bevel(262, 3 + (pr ? 1 : 0), 54, 19, C_TEAL, C_CYAN, C_BLACK);
@@ -904,7 +920,8 @@ static void picker_input(u32 kd, u32 kh, u32 ku, u32 kr) {
     }
 }
 
-static bool upd_later = false;   /* B on the update window: not until the next start */
+static bool upd_later = false;   /* B on the update window: until the button is tapped again */
+static bool upd_ask = false;
 
 static bool update_shown(void) {
     UpdState st = update_state();
@@ -953,7 +970,8 @@ static void draw_bottom(void) {
 static int hit_test(int x, int y) {
     if (y < LIST_Y0 - 2) {
         for (int i = 0; i < 3; i++) if (x >= 4 + i * 52 && x < 52 + i * 52) return T_TAB0 + i;
-        if (x >= 160 && x < 258) return T_SEARCH;
+        if (x >= 160 && x < 235) return T_SEARCH;
+        if (x >= 235 && x < 262) return T_UPDATE;
         if (x >= 262) return T_COUNTRY;
         return T_NONE;
     }
@@ -970,6 +988,7 @@ static void activate(int target, touchPosition tp) {
     switch (target) {
         case T_TAB0: case T_TAB1: case T_TAB2: set_band(target - T_TAB0); break;
         case T_SEARCH: open_search(); break;
+        case T_UPDATE: upd_ask = true; break;
         case T_COUNTRY: open_picker(); break;
         case T_LIST: {
             int row = (int)((tp.py - LIST_Y0 + scroll) / ROW_H);
@@ -1116,14 +1135,28 @@ int main(int argc, char **argv) {
             tune_to(cur);
         }
         if (wifi_up && scan_waiting) start_scan();
-        if (wifi_up && update_state() == UPD_IDLE) update_check(!envIsHomebrew(), argc > 0 ? argv[0] : NULL);
         static UpdState last_us = UPD_IDLE;
+        if (upd_ask) {
+            upd_ask = false;
+            upd_later = false;
+            UpdState st = update_state();
+            if (st == UPD_IDLE || st == UPD_LATEST || st == UPD_FAILED) {
+                if (!net_ok) show_toast("NO NETWORK");
+                else if (!wifi_up) show_toast("CONNECT TO WI-FI TO CHECK FOR UPDATES");
+                else {
+                    show_toast("CHECKING FOR UPDATES");
+                    last_us = UPD_CHECKING;
+                    update_check(!envIsHomebrew(), argc > 0 ? argv[0] : NULL);
+                }
+            }
+        }
         UpdState us = update_state();
         if (us != last_us) {
             last_us = us;
             if (us == UPD_LATEST || us == UPD_FAILED) logf_("update: %s", update_msg());
             if (us == UPD_AVAILABLE) logf_("update: %s is out (this is build %d)", update_tag(), APP_BUILD);
             if (us == UPD_DONE) logf_("update: %s installed", update_tag());
+            if (us == UPD_LATEST) show_toast("%s", update_msg());
             if (us == UPD_FAILED) show_toast("UPDATE FAILED: %s", update_msg());
         }
 

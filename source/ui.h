@@ -29,7 +29,7 @@
 #define LCD_DIM   RGB(120, 92, 54)
 
 typedef enum {
-    IC_PLAY, IC_STOP, IC_PREV, IC_HEART, IC_SCAN, IC_SPEAKER, IC_NOTE, IC_COUNT
+    IC_PLAY, IC_STOP, IC_PREV, IC_HEART, IC_SCAN, IC_SPEAKER, IC_NOTE, IC_UPDATE, IC_COUNT
 } Icon;
 
 void ui_init(void);

@@ -259,8 +259,9 @@ static bool start(ThreadFunc fn, int offset) {
 }
 
 void update_check(bool cia, const char *path) {
-    if (u_state != UPD_IDLE) return;
+    if (u_state != UPD_IDLE && u_state != UPD_LATEST && u_state != UPD_FAILED) return;
     u_cia = cia;
+    u_path[0] = 0;
     /* only a .3dsx on the SD card can be swapped (not one sent over 3dslink) */
     if (!cia && path && !strncmp(path, "sdmc:/", 6) && strlen(path) < sizeof u_path - 4)
         snprintf(u_path, sizeof u_path, "%s", path);

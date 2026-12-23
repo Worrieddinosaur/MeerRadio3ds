@@ -158,6 +158,15 @@ int main(void) {
     f = station_find_url(fav_url);
     assert(f >= 0 && g_st[f].fav);
 
+    /* http:// scan entry with a stripped CJK name doesn't duplicate an https:// preset */
+    g_list = "[{\"stationuuid\":\"kp1\",\"name\":\"\\ud3c9\\uc591FM105.2\","
+             "\"url_resolved\":\"http://listen7.myradio24.com/69366/\","
+             "\"tags\":\"105.2 fm\",\"codec\":\"MP3\",\"hls\":0}]";
+    assert(scan("KP", NULL, 0) == 0);
+    int kp_shown = 0;
+    for (int i = 0; i < g_nst; i++) if (station_shows(i)) kp_shown++;
+    assert(kp_shown == 1);
+
     char rm[64];
     snprintf(rm, sizeof rm, "rm -rf %s", dir);
     assert(!chdir("/") && !system(rm));

@@ -76,6 +76,7 @@ Meer Radio waits for the console to be on Wi-Fi before it tunes in or scans: ope
 | START | Exit |
 | Touch | Tap stations, tabs and buttons. Drag the list to scroll |
 | SEARCH box | Find stations by name or frequency across FM and AM: `rock`, `89.1`, `89`, `fm 98`. Tap a tab to leave the search |
+| Update button | Small download button next to the country badge: check GitHub for a newer release and install it |
 
 ## Picking your country
 

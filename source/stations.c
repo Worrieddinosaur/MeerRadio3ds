@@ -200,10 +200,21 @@ static bool parse_line(char *line, Station *st) {
     return st->url[0] && st->freq > 0;
 }
 
+static bool same_url(const char *a, const char *b) {
+    if (!strncasecmp(a, "https://", 8)) a += 8;
+    else if (!strncasecmp(a, "http://", 7)) a += 7;
+    if (!strncasecmp(b, "https://", 8)) b += 8;
+    else if (!strncasecmp(b, "http://", 7)) b += 7;
+    size_t la = strlen(a), lb = strlen(b);
+    while (la && a[la - 1] == '/') la--;
+    while (lb && b[lb - 1] == '/') lb--;
+    return la == lb && !strncmp(a, b, la);
+}
+
 int station_find_url(const char *url) {
     if (!url || !url[0]) return -1;
     for (int i = 0; i < g_nst; i++)
-        if (!strcmp(g_st[i].url, url)) return i;
+        if (same_url(g_st[i].url, url)) return i;
     return -1;
 }
 
@@ -211,7 +222,7 @@ static bool is_dup(const Station *list, int n, const Station *s) {
     for (int i = 0; i < n; i++) {
         /* a favourite kept from another country doesn't hide this country's own copy */
         if (list[i].country[0] && s->country[0] && strcasecmp(list[i].country, s->country)) continue;
-        if (!strcmp(list[i].url, s->url)) return true;
+        if (same_url(list[i].url, s->url)) return true;
         if (list[i].band == s->band && fabsf(list[i].freq - s->freq) < 0.05f &&
             !strncasecmp(list[i].name, s->name, 10))
             return true;
@@ -242,7 +253,7 @@ static void apply_favs(void) {
     for (int i = 0; i < g_nst; i++) {
         g_st[i].fav = false;
         for (int j = 0; j < nfavs; j++)
-            if (!strcmp(favs[j].url, g_st[i].url)) {
+            if (same_url(favs[j].url, g_st[i].url)) {
                 g_st[i].fav = true;
                 if (!favs[j].name[0]) favs[j] = g_st[i];   /* bare URL: saved whole from now on */
                 break;
@@ -264,7 +275,7 @@ void station_toggle_fav(int idx) {
         if (nfavs < MAX_FAVS) favs[nfavs++] = *s;
     } else {
         for (int j = 0; j < nfavs; j++) {
-            if (!strcmp(favs[j].url, s->url)) {
+            if (same_url(favs[j].url, s->url)) {
                 memmove(&favs[j], &favs[j + 1], (size_t)(nfavs - j - 1) * sizeof favs[0]);
                 nfavs--;
                 break;
@@ -373,7 +384,7 @@ static void cache_path(const char *cc, char *out, size_t n) {
 static void drop_scanned(void) {
     int w = 0;
     for (int i = 0; i < g_nst; i++)
-        if (!g_st[i].scanned || g_st[i].fav || !strcmp(g_st[i].url, g_set.last)) g_st[w++] = g_st[i];
+        if (!g_st[i].scanned || g_st[i].fav || same_url(g_st[i].url, g_set.last)) g_st[w++] = g_st[i];
     g_nst = w;
 }
 
