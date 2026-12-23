@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/socket.h>
 #include "manifest.h"
 #include "update.h"
 #include "update_key.h"
@@ -22,6 +23,8 @@
 #endif
 
 #define RELEASES "https://github.com/Worrieddinosaur/MeerRadio3ds/releases"
+/* AM refused curl's odd-sized pieces, so the CIA goes in whole blocks, as FBI does */
+#define BLOCK (128 * 1024)
 
 static volatile UpdState u_state = UPD_IDLE;
 static volatile unsigned u_got, u_size, u_bps;   /* the install's download: bytes so far, file size, speed */
@@ -50,6 +53,17 @@ static int xfer_cb(void *u, curl_off_t dltotal, curl_off_t dlnow, curl_off_t ut,
     return u_cancel;
 }
 
+static int sockopt_cb(void *u, curl_socket_t fd, curlsocktype purpose) {
+    (void)u;
+    if (purpose == CURLSOCKTYPE_IPCXN) {
+        /* soc:u defaults to a ~4 KB TCP window (~23 KB/s across a 180 ms ocean hop) */
+        static const int rcv[] = { 128 * 1024, 65535, 32 * 1024 };
+        for (size_t i = 0; i < sizeof rcv / sizeof rcv[0]; i++)
+            if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcv[i], sizeof rcv[i]) == 0) break;
+    }
+    return CURL_SOCKOPT_OK;
+}
+
 static CURL *easy(const char *url, long timeout, bool progress) {
     CURL *c = curl_easy_init();
     if (!c) return NULL;
@@ -63,6 +77,10 @@ static CURL *easy(const char *url, long timeout, bool progress) {
     curl_easy_setopt(c, CURLOPT_FAILONERROR, 1L);
     curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 15L);
     curl_easy_setopt(c, CURLOPT_TIMEOUT, timeout);
+    if (progress) {
+        curl_easy_setopt(c, CURLOPT_BUFFERSIZE, (long)BLOCK);
+        curl_easy_setopt(c, CURLOPT_SOCKOPTFUNCTION, sockopt_cb);
+    }
     curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, xfer_cb);
     curl_easy_setopt(c, CURLOPT_XFERINFODATA, progress ? (void *)1 : NULL);
@@ -126,9 +144,6 @@ static void check_main(void *arg) {
 }
 
 /* ---------------------------------------------------------- install --- */
-
-/* AM refused curl's odd-sized pieces, so the CIA goes in whole blocks, as FBI does */
-#define BLOCK (128 * 1024)
 
 typedef struct {
     Handle cia;
@@ -234,10 +249,13 @@ static void install_main(void *arg) {
 
 /* ---------------------------------------------------------------------- */
 
-static bool start(ThreadFunc fn) {
+static bool start(ThreadFunc fn, int offset) {
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-    return threadCreate(fn, NULL, 256 * 1024, prio + 2 > 0x3F ? 0x3F : prio + 2, -2, true) != NULL;
+    prio += offset;
+    if (prio < 0x18) prio = 0x18;
+    if (prio > 0x3F) prio = 0x3F;
+    return threadCreate(fn, NULL, 256 * 1024, prio, -2, true) != NULL;
 }
 
 void update_check(bool cia, const char *path) {
@@ -247,14 +265,14 @@ void update_check(bool cia, const char *path) {
     if (!cia && path && !strncmp(path, "sdmc:/", 6) && strlen(path) < sizeof u_path - 4)
         snprintf(u_path, sizeof u_path, "%s", path);
     u_state = UPD_CHECKING;
-    if (!start(check_main)) set(UPD_LATEST, "couldn't start the check");
+    if (!start(check_main, 2)) set(UPD_LATEST, "couldn't start the check");
 }
 
 void update_install(void) {
     if (u_state != UPD_AVAILABLE) return;
     u_got = u_size = u_bps = 0;
     u_state = UPD_INSTALLING;
-    if (!start(install_main)) set(UPD_FAILED, "couldn't start the download");
+    if (!start(install_main, 0)) set(UPD_FAILED, "couldn't start the download");
 }
 
 void update_cancel(void) { u_cancel = true; }

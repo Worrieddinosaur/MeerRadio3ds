@@ -1164,7 +1164,7 @@ int main(int argc, char **argv) {
         }
 
         if (update_shown()) {
-            if ((kd & KEY_A) && update_state() == UPD_AVAILABLE) update_install();
+            if ((kd & KEY_A) && update_state() == UPD_AVAILABLE) { stop_play(); update_install(); }
             if ((kd & KEY_B) && update_state() != UPD_INSTALLING) upd_later = true;
             if (kr & KEY_R) change_volume(0.05f);
             if (kr & KEY_L) change_volume(-0.05f);
