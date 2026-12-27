@@ -320,8 +320,8 @@ static void open_picker(void) {
     pk_touch = false;
 }
 
-enum { LED_OFF = 0, LED_YELLOW, LED_GREEN, LED_RED };
-static int cur_led = LED_OFF;
+enum { SLED_OFF = 0, SLED_YELLOW, SLED_GREEN, SLED_RED };
+static int cur_led = SLED_OFF;
 
 /* Same rule as gsp::Lcd: open ptm:sysm only for the call, and send the 32-step
  * RGB pattern only when the state changes */
@@ -331,9 +331,9 @@ static void set_led(int state) {
     if (R_FAILED(ptmSysmInit())) return;
     struct { u8 delay, smooth, hold, pad, r[32], g[32], b[32]; } pat = {0};
     _Static_assert(sizeof pat == 0x64, "PTMSYSM LED pattern size");
-    if (state != LED_OFF) {
-        u8 r = state == LED_GREEN ? 0 : 220;
-        u8 g = state == LED_GREEN ? 180 : (state == LED_YELLOW ? 150 : 0);
+    if (state != SLED_OFF) {
+        u8 r = state == SLED_GREEN ? 0 : 220;
+        u8 g = state == SLED_GREEN ? 180 : (state == SLED_YELLOW ? 150 : 0);
         pat.delay = 16;
         pat.smooth = 16;
         pat.hold = 0xFF;
@@ -355,7 +355,7 @@ static void apt_hook(APT_HookType hook, void *param) {
     switch (hook) {
         case APTHOOK_ONSUSPEND:
         case APTHOOK_ONSLEEP:
-            set_led(LED_OFF);
+            set_led(SLED_OFF);
             was_playing = is_playing() && cur >= 0;
             player_set_suspended(true);
             logf_(hook == APTHOOK_ONSLEEP ? "going to sleep" : "HOME pressed, pausing");
@@ -1302,12 +1302,12 @@ int main(int argc, char **argv) {
 
         if (led_t < 1) led_t += dt;
         PlayerState lps = player_state();
-        int want_led = (lid_off && !headphones) ? LED_OFF
-                     : lps == PS_PLAYING ? LED_GREEN
-                     : (lps == PS_CONNECTING || lps == PS_BUFFERING) ? LED_YELLOW
-                     : (lps == PS_ERROR || (tune_waiting && !wifi_up)) ? LED_RED
-                     : tune_waiting ? LED_YELLOW : LED_OFF;
-        if (want_led != cur_led && (want_led == LED_OFF || led_t >= 0.25f)) {
+        int want_led = (lid_off && !headphones) ? SLED_OFF
+                     : lps == PS_PLAYING ? SLED_GREEN
+                     : (lps == PS_CONNECTING || lps == PS_BUFFERING) ? SLED_YELLOW
+                     : (lps == PS_ERROR || (tune_waiting && !wifi_up)) ? SLED_RED
+                     : tune_waiting ? SLED_YELLOW : SLED_OFF;
+        if (want_led != cur_led && (want_led == SLED_OFF || led_t >= 0.25f)) {
             set_led(want_led);
             led_t = 0;
         }
@@ -1343,7 +1343,7 @@ int main(int argc, char **argv) {
     update_cancel();
     for (int i = 0; i < 300 && (scan_state() == SCAN_RUNNING || update_busy()); i++) svcSleepThread(10 * 1000000LL);
     if (!player_exit() || scan_state() == SCAN_RUNNING || update_busy()) logf_("exit: a network thread was still running");
-    set_led(LED_OFF);
+    set_led(SLED_OFF);
     set_screens(true);
     aptSetSleepAllowed(true);
     if (ac_ok) acExit();
