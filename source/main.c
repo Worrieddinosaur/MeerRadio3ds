@@ -320,6 +320,33 @@ static void open_picker(void) {
     pk_touch = false;
 }
 
+enum { LED_OFF = 0, LED_YELLOW, LED_GREEN, LED_RED };
+static int cur_led = LED_OFF;
+
+/* Same rule as gsp::Lcd: open ptm:sysm only for the call, and send the 32-step
+ * RGB pattern only when the state changes */
+static void set_led(int state) {
+    if (state == cur_led) return;
+    cur_led = state;
+    if (R_FAILED(ptmSysmInit())) return;
+    struct { u8 delay, smooth, hold, pad, r[32], g[32], b[32]; } pat = {0};
+    _Static_assert(sizeof pat == 0x64, "PTMSYSM LED pattern size");
+    if (state != LED_OFF) {
+        u8 r = state == LED_GREEN ? 0 : 220;
+        u8 g = state == LED_GREEN ? 180 : (state == LED_YELLOW ? 150 : 0);
+        pat.delay = 16;
+        pat.smooth = 16;
+        pat.hold = 0xFF;
+        memset(pat.r, r, 32);
+        memset(pat.g, g, 32);
+    }
+    u32 *ipc = getThreadCommandBuffer();
+    ipc[0] = 0x08010640;   /* PTMSYSM_SetInfoLEDPattern */
+    memcpy(&ipc[1], &pat, 0x64);
+    svcSendSyncRequest(*ptmSysmGetSessionHandle());
+    ptmSysmExit();
+}
+
 /* Runs inside aptMainLoop when HOME is pressed or the console sleeps. It only
  * flips flags: taking a lock here can deadlock against the audio threads and
  * freeze the console. The main loop restarts the station afterwards. */
@@ -328,6 +355,7 @@ static void apt_hook(APT_HookType hook, void *param) {
     switch (hook) {
         case APTHOOK_ONSUSPEND:
         case APTHOOK_ONSLEEP:
+            set_led(LED_OFF);
             was_playing = is_playing() && cur >= 0;
             player_set_suspended(true);
             logf_(hook == APTHOOK_ONSLEEP ? "going to sleep" : "HOME pressed, pausing");
@@ -1083,7 +1111,7 @@ int main(int argc, char **argv) {
 
     hidSetRepeatParameters(18, 5);
     u64 last = osGetTime();
-    float shell_t = 0;
+    float shell_t = 0, led_t = 0.25f;
 
     while (aptMainLoop()) {
         hidScanInput();
@@ -1207,8 +1235,6 @@ int main(int argc, char **argv) {
         } else if (scan_state() != SCAN_RUNNING) {
             if (kr & KEY_DOWN) { if (sel < nview - 1) sel++; follow = true; }
             if (kr & KEY_UP) { if (sel > 0) sel--; follow = true; }
-            if (kr & KEY_CPAD_DOWN) { if (sel < nview - 1) sel++; follow = true; }
-            if (kr & KEY_CPAD_UP) { if (sel > 0) sel--; follow = true; }
             if (kd & KEY_RIGHT) tune_step(1);
             if (kd & KEY_LEFT) tune_step(-1);
             if (kd & KEY_A) {
@@ -1274,6 +1300,18 @@ int main(int argc, char **argv) {
         bool want_sleep = !(player_active() && headphones);   /* waiting for Wi-Fi doesn't keep it awake */
         if (want_sleep != sleep_allowed) { aptSetSleepAllowed(want_sleep); sleep_allowed = want_sleep; }
 
+        if (led_t < 1) led_t += dt;
+        PlayerState lps = player_state();
+        int want_led = (lid_off && !headphones) ? LED_OFF
+                     : lps == PS_PLAYING ? LED_GREEN
+                     : (lps == PS_CONNECTING || lps == PS_BUFFERING) ? LED_YELLOW
+                     : (lps == PS_ERROR || (tune_waiting && !wifi_up)) ? LED_RED
+                     : tune_waiting ? LED_YELLOW : LED_OFF;
+        if (want_led != cur_led && (want_led == LED_OFF || led_t >= 0.25f)) {
+            set_led(want_led);
+            led_t = 0;
+        }
+
         if (name_anim < 1) name_anim += dt * 4;
         if (toast_t > 0) toast_t -= dt;
 
@@ -1305,6 +1343,7 @@ int main(int argc, char **argv) {
     update_cancel();
     for (int i = 0; i < 300 && (scan_state() == SCAN_RUNNING || update_busy()); i++) svcSleepThread(10 * 1000000LL);
     if (!player_exit() || scan_state() == SCAN_RUNNING || update_busy()) logf_("exit: a network thread was still running");
+    set_led(LED_OFF);
     set_screens(true);
     aptSetSleepAllowed(true);
     if (ac_ok) acExit();
